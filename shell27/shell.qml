@@ -622,7 +622,7 @@ ShellRoot {
                         Text {
                             id: splashTitle
                             anchors.fill: parent
-                            text: "Your Mac is loading..."
+                            text: "shell27 is starting, please be patient..."
                             color: "white"
                             font.family: uiBoldFontLoader.status === FontLoader.Ready ? uiBoldFontLoader.name : "Open Runde Semibold"
                             font.pixelSize: parent.width < 600 ? 40 : 64
