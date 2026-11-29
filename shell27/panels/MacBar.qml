@@ -875,7 +875,15 @@ Scope {
                 ctx.closePath();
                 ctx.fill();
             } else if (k === "wifi") {
-                return;
+                return; 
+            } else if (k === "chevrons") {
+                // two chevrons, level 0 points left and level 1 points right
+                var mt = Math.max(0, Math.min(1, level));
+                var mTip = 4.3 + 3.5 * mt, mArm = 7.8 - 3.5 * mt;
+                ctx.lineWidth = 1.8;
+                poly([mArm, 4.5, mTip, 9, mArm, 13.5], false);
+                poly([mArm + 5.5, 4.5, mTip + 5.5, 9, mArm + 5.5, 13.5], false);
+                ctx.lineWidth = 1.5;
             } else if (k === "bluetooth") {
                 poly([5, 5.5, 13, 12.5, 9, 16, 9, 2, 13, 5.5, 5, 12.5], false);
                 if (flag) line(2.5, 2.5, 15.5, 15.5);
