@@ -3020,6 +3020,10 @@ Scope {
                         SSwitch { t: pal; checked: root.bar ? root.bar.showTray : true; onToggled: v => { if (root.bar) root.bar.showTray = v; } }
                     }
                     SRow {
+                        t: pal; title: I18n.tr("Collapse the system tray behind an arrow")
+                        SSwitch { t: pal; checked: root.bar ? root.bar.trayCollapse : false; onToggled: v => { if (root.bar) root.bar.trayCollapse = v; } }
+                    }
+                    SRow {
                         t: pal; title: I18n.tr("Siri")
                         subtitle: I18n.tr("Show the classic Siri shortcut in the menu bar")
                         SSwitch { t: pal; checked: root.bar ? root.bar.barWidgetEnabled("siri") : true; onToggled: v => { if (root.bar) root.bar.setBarWidget("siri", v); } }

@@ -551,12 +551,11 @@ def list_virtual(kind: str, show_hidden: bool, dark: bool, req_id: str, tag_filt
                 pass
         items.sort(key=lambda x: x["displayName"].lower())
     elif kind == "home":
-        seen = set()
-        app_dirs = [HOME]
-        for d in app_dirs:
-            if not d.is_dir():
-                continue
-        items.sort(key=lambda x: x["displayName"].lower())
+        if HOME.is_dir():
+            for p in sorted(HOME.iterdir(), key=lambda x: x.name.lower()):
+                if not show_hidden and p.name.startswith("."):
+                    continue
+                items.append(build_entry(p, meta, dark, req_id))
     elif kind == "trash":
         if TRASH_FILES.is_dir():
             for p in TRASH_FILES.iterdir():
