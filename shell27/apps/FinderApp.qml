@@ -219,6 +219,7 @@ Scope {
 
     function folderLabel(path) {
         if (!path || path === "/") return "Macintosh HD";
+        if (path === "finder://home") return "Home";
         if (path === "finder://recents") return "Recents";
         if (path === "finder://applications") return "Applications";
         if (path === "finder://trash") return "Trash";

@@ -550,6 +550,13 @@ def list_virtual(kind: str, show_hidden: bool, dark: bool, req_id: str, tag_filt
             except OSError:
                 pass
         items.sort(key=lambda x: x["displayName"].lower())
+    elif kind == "home":
+        seen = set()
+        app_dirs = [HOME]
+        for d in app_dirs:
+            if not d.is_dir():
+                continue
+        items.sort(key=lambda x: x["displayName"].lower())
     elif kind == "trash":
         if TRASH_FILES.is_dir():
             for p in TRASH_FILES.iterdir():
@@ -818,6 +825,7 @@ def _discover_mount_locations():
 def default_sidebar_categories():
     favorites = [
         {"id": "airdrop", "label": "AirDrop", "path": "finder://airdrop", "glyph": "airdrop"},
+        {"id": "home", "label": "Home", "path": "finder://home", "glyph": "home"},
         {"id": "recents", "label": "Recents", "path": "finder://recents", "glyph": "clock"},
         {"id": "applications", "label": "Applications", "path": "finder://applications", "glyph": "apps"},
         {"id": "desktop", "label": "Desktop", "path": str(HOME / "Desktop"), "glyph": "desktop"},
