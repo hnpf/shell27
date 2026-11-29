@@ -704,6 +704,117 @@ def handle_list(cmd):
     })
 
 
+def _decode_udev_escape(s: str) -> str:
+    """Decode \\xHH escapes used in /dev/disk/by-label and /etc/fstab."""
+    import re
+    return re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), s)
+
+
+def _get_mount_labels():
+    """Get user-friendly labels for mounted volumes from fstab, by-label, and lsblk."""
+    labels = {}
+
+    # 1. /etc/fstab x-gvfs-name=... (written by gnome-disks for custom display names)
+    try:
+        fstab = Path("/etc/fstab")
+        if fstab.is_file():
+            for line in fstab.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                parts = s.split()
+                if len(parts) < 4:
+                    continue
+                mp = _decode_udev_escape(parts[1])
+                opts = parts[3].split(",")
+                for opt in opts:
+                    if opt.startswith("x-gvfs-name="):
+                        val = _decode_udev_escape(opt.split("=", 1)[1]).strip()
+                        if val:
+                            labels[mp] = val
+    except Exception:
+        pass
+
+    # 2. /dev/disk/by-label/* matched against /proc/mounts (fast, no subprocesses)
+    dev_to_label = {}
+    by_label = Path("/dev/disk/by-label")
+    if by_label.is_dir():
+        try:
+            for entry in by_label.iterdir():
+                try:
+                    real_dev = os.path.realpath(entry)
+                    dev_to_label[real_dev] = _decode_udev_escape(entry.name)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    if dev_to_label:
+        try:
+            for line in Path("/proc/mounts").read_text(encoding="utf-8", errors="ignore").splitlines():
+                parts = line.split()
+                if len(parts) < 2:
+                    continue
+                dev = parts[0]
+                mp = _decode_udev_escape(parts[1])
+                if mp in labels:
+                    continue
+                if dev.startswith("/dev/"):
+                    real_dev = os.path.realpath(dev)
+                    if real_dev in dev_to_label:
+                        labels[mp] = dev_to_label[real_dev]
+        except Exception:
+            pass
+
+    # 3. lsblk fallback for LABEL / PARTLABEL
+    try:
+        res = subprocess.run(
+            ["lsblk", "-Jno", "NAME,LABEL,PARTLABEL,MOUNTPOINT,MOUNTPOINTS"],
+            capture_output=True, text=True, timeout=2,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            data = json.loads(res.stdout)
+            def walk_devs(devs):
+                for dev in devs:
+                    label = (dev.get("label") or dev.get("partlabel") or "").strip()
+                    if label:
+                        for mp_key in ("mountpoint", "mountpoints"):
+                            mp = dev.get(mp_key)
+                            if isinstance(mp, list):
+                                for m in mp:
+                                    if m and m not in labels:
+                                        labels[m] = label
+                            elif isinstance(mp, str) and mp and mp not in labels:
+                                labels[mp] = label
+                    walk_devs(dev.get("children", []))
+            walk_devs(data.get("blockdevices", []))
+    except Exception:
+        pass
+
+    return labels
+
+
+def _discover_mount_locations():
+    """Discover mounted drives with friendly labels."""
+    mount_labels = _get_mount_labels()
+    found = []
+    seen_paths = set()
+    for base in [Path(f"/run/media/{os.getuid()}"), Path(f"/run/media/{HOME.name}"), Path("/mnt")]:
+        if base.is_dir():
+            try:
+                for m in sorted(base.iterdir()):
+                    if m.is_dir() and (os.path.ismount(m) or any(m.iterdir())):
+                        mp = str(m)
+                        if mp in seen_paths:
+                            continue
+                        seen_paths.add(mp)
+                        label = mount_labels.get(mp, m.name)
+                        found.append({"id": f"mnt-{m.name}", "label": label, "path": mp, "glyph": "external"})
+            except Exception:
+                pass
+    return found
+
+
 def default_sidebar_categories():
     favorites = [
         {"id": "airdrop", "label": "AirDrop", "path": "finder://airdrop", "glyph": "airdrop"},
@@ -722,17 +833,8 @@ def default_sidebar_categories():
         {"id": "icloud", "label": "iCloud Drive", "path": str(HOME / "iCloud Drive"), "glyph": "cloud"},
         {"id": "shared", "label": "Shared", "path": str(HOME / "Public") if (HOME / "Public").exists() else "finder://network", "glyph": "shared"},
     ]
-    locations = [
-        {"id": "root", "label": "Macintosh HD", "path": "/", "glyph": "drive"},
-    ]
-    for base in [Path(f"/run/media/{os.getuid()}"), Path(f"/run/media/{HOME.name}"), Path("/mnt")]:
-        if base.is_dir():
-            try:
-                for m in sorted(base.iterdir()):
-                    if m.is_dir() and any(m.iterdir()):
-                        locations.append({"id": f"mnt-{m.name}", "label": m.name, "path": str(m), "glyph": "external"})
-            except Exception:
-                pass
+    locations = [{"id": "root", "label": "Macintosh HD", "path": "/", "glyph": "drive"}]
+    locations.extend(_discover_mount_locations())
     locations.append({"id": "network", "label": "Network", "path": "finder://network", "glyph": "network"})
     locations.append({"id": "trash", "label": "Trash", "path": "finder://trash", "glyph": "trash"})
 
@@ -743,13 +845,46 @@ def default_sidebar_categories():
     ]
 
 
+def _sync_sidebar_mounts(categories):
+    """Keep auto-discovered drive entries and labels in sync with live mounts."""
+    live_mounts = _discover_mount_locations()
+    live_by_path = {m["path"]: m for m in live_mounts}
+    for cat in categories:
+        if cat.get("id") != "locations":
+            continue
+        existing = cat.get("items", [])
+        updated = []
+        seen_paths = set()
+        for it in existing:
+            it_id = it.get("id", "")
+            it_path = it.get("path", "")
+            if it_id.startswith("mnt-"):
+                if it_path in live_by_path:
+                    updated.append(live_by_path[it_path])
+                    seen_paths.add(it_path)
+            else:
+                updated.append(it)
+                seen_paths.add(it_path)
+        # Insert any newly mounted drives before Network / Trash
+        new_items = [m for m in live_mounts if m["path"] not in seen_paths]
+        if new_items:
+            insert_idx = len(updated)
+            for idx, it in enumerate(updated):
+                if it.get("id") in ("network", "trash") or it.get("path") in ("finder://network", "finder://trash"):
+                    insert_idx = idx
+                    break
+            updated = updated[:insert_idx] + new_items + updated[insert_idx:]
+        cat["items"] = updated
+    return categories
+
+
 def load_sidebar():
     with SIDEBAR_LOCK:
         if SIDEBAR_PATH.exists():
             try:
                 data = json.loads(SIDEBAR_PATH.read_text(encoding="utf-8"))
                 if isinstance(data, list) and len(data) > 0:
-                    return data
+                    return _sync_sidebar_mounts(data)
             except Exception:
                 pass
         defs = default_sidebar_categories()
@@ -785,6 +920,7 @@ def handle_sidebar(cmd):
         "locations": locations,
         "cloud": cloud,
         "tags": TAG_DEFS,
+        "hfsTool": _detect_hfs_tool(),
     })
 
 
@@ -1060,20 +1196,48 @@ def handle_bulk_rename(cmd):
 
 
 def handle_duplicate(cmd):
-    src = Path(cmd.get("path", ""))
-    if not src.exists():
-        return
-    stem, suf = src.stem, src.suffix
-    dst = src.parent / f"{stem} copy{suf}"
-    i = 2
-    while dst.exists():
-        dst = src.parent / f"{stem} copy {i}{suf}"
-        i += 1
-    if src.is_dir():
-        shutil.copytree(src, dst)
-    else:
-        shutil.copy2(src, dst)
-    emit({"event": "mutated", "path": str(src.parent), "select": str(dst)})
+    paths = cmd.get("paths") or ([cmd.get("path", "")] if cmd.get("path") else [])
+    last_dst = ""
+    parent = ""
+    for ps in paths:
+        src = Path(ps)
+        if not src.exists():
+            continue
+        parent = str(src.parent)
+        stem, suf = src.stem, src.suffix
+        dst = src.parent / f"{stem} copy{suf}"
+        i = 2
+        while dst.exists():
+            dst = src.parent / f"{stem} copy {i}{suf}"
+            i += 1
+        if src.is_dir():
+            shutil.copytree(src, dst)
+        else:
+            shutil.copy2(src, dst)
+        last_dst = str(dst)
+    if parent:
+        emit({"event": "mutated", "path": parent, "select": last_dst})
+
+
+def handle_make_alias(cmd):
+    paths = cmd.get("paths") or ([cmd.get("path", "")] if cmd.get("path") else [])
+    last_dst = ""
+    parent = ""
+    for ps in paths:
+        src = Path(ps)
+        if not src.exists():
+            continue
+        parent = str(src.parent)
+        stem, suf = src.stem, src.suffix
+        dst = src.parent / f"{stem} alias{suf}"
+        i = 2
+        while dst.exists() or dst.is_symlink():
+            dst = src.parent / f"{stem} alias {i}{suf}"
+            i += 1
+        os.symlink(str(src), str(dst))
+        last_dst = str(dst)
+    if parent:
+        emit({"event": "mutated", "path": parent, "select": last_dst})
 
 
 def handle_trash(cmd):
@@ -1422,10 +1586,12 @@ def handle_paste(cmd):
     dest = Path(cmd.get("dest", ""))
     if not dest.is_dir():
         return
+    source_parents = set()
     for ps in sources:
         src = Path(ps)
-        if not src.exists() or src.parent == dest and mode == "move":
+        if not src.exists() or (src.parent == dest and mode == "move"):
             continue
+        source_parents.add(str(src.parent))
         dst = dest / src.name
         i = 2
         while dst.exists():
@@ -1437,7 +1603,20 @@ def handle_paste(cmd):
             shutil.copytree(str(src), str(dst))
         else:
             shutil.copy2(str(src), str(dst))
+    # After a move, clear the clipboard so the user can't accidentally re-move.
+    if mode == "move":
+        try:
+            tmp = CLIPBOARD_PATH.with_name(CLIPBOARD_PATH.name + ".tmp")
+            tmp.write_text(json.dumps({"paths": [], "mode": "copy"}), encoding="utf-8")
+            tmp.replace(CLIPBOARD_PATH)
+        except Exception:
+            pass
+        emit({"event": "clipboardCleared"})
     emit({"event": "mutated", "path": str(dest)})
+    # Also refresh the source folder(s) so moved-away items disappear.
+    for sp in source_parents:
+        if sp != str(dest):
+            emit({"event": "mutated", "path": sp})
 
 
 def handle_clipboard_set(cmd):
@@ -1638,6 +1817,473 @@ def handle_picker_result(cmd):
     emit({"event": "pickerSaved"})
 
 
+def handle_create_clean_zip(cmd):
+    paths = [Path(p) for p in cmd.get("paths", []) if Path(p).exists()]
+    if not paths:
+        return
+    parent = paths[0].parent
+    base_name = paths[0].stem if len(paths) == 1 else "Archive"
+    out_file = parent / f"{base_name}.zip"
+    i = 2
+    while out_file.exists():
+        out_file = parent / f"{base_name} {i}.zip"
+        i += 1
+    junk_names = {".DS_Store", "__MACOSX", "Thumbs.db", "desktop.ini", ".Spotlight-V100", ".Trashes", ".git", "__pycache__"}
+    emit({"event": "busy", "label": f"Creating clean ZIP {out_file.name}…"})
+    try:
+        with zipfile.ZipFile(out_file, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            for p in paths:
+                if p.is_dir():
+                    for root_dir, dirs, files in os.walk(p):
+                        dirs[:] = [d for d in dirs if d not in junk_names and not d.startswith("._")]
+                        for fn in files:
+                            if fn in junk_names or fn.startswith("._"):
+                                continue
+                            fp = Path(root_dir) / fn
+                            zf.write(fp, fp.relative_to(parent))
+                else:
+                    if p.name not in junk_names and not p.name.startswith("._"):
+                        zf.write(p, p.name)
+        emit({"event": "mutated", "path": str(parent), "select": str(out_file)})
+        emit({"event": "busyDone", "label": f"Created {out_file.name}"})
+    except Exception as e:
+        emit({"event": "error", "message": f"Clean ZIP failed: {e}"})
+    finally:
+        emit({"event": "busyDone"})
+
+
+def handle_touch(cmd):
+    paths = cmd.get("paths", [])
+    parent = ""
+    count = 0
+    for ps in paths:
+        p = Path(ps)
+        if p.exists():
+            parent = str(p.parent)
+            try:
+                os.utime(p, None)
+                count += 1
+            except OSError as e:
+                emit({"event": "error", "message": f"Touch failed: {e}"})
+                return
+    if parent:
+        emit({"event": "mutated", "path": parent})
+        emit({"event": "busyDone", "label": f"Touched {count} item{'s' if count != 1 else ''}"})
+
+
+def handle_hashes(cmd):
+    ps = cmd.get("path", "")
+    p = Path(ps)
+    if not p.is_file():
+        emit({"event": "error", "message": "Hashes can only be computed for files."})
+        return
+    emit({"event": "busy", "label": f"Computing hashes for {p.name}…"})
+    try:
+        h_md5 = hashlib.md5()
+        h_sha1 = hashlib.sha1()
+        h_sha256 = hashlib.sha256()
+        h_sha512 = hashlib.sha512()
+        with open(p, "rb") as f:
+            while True:
+                chunk = f.read(1048576)
+                if not chunk:
+                    break
+                h_md5.update(chunk)
+                h_sha1.update(chunk)
+                h_sha256.update(chunk)
+                h_sha512.update(chunk)
+        lines = [
+            {"label": "File", "value": p.name},
+            {"label": "Size", "value": format_size(p.stat().st_size)},
+            {"label": "MD5", "value": h_md5.hexdigest(), "copyable": True},
+            {"label": "SHA-1", "value": h_sha1.hexdigest(), "copyable": True},
+            {"label": "SHA-256", "value": h_sha256.hexdigest(), "copyable": True},
+            {"label": "SHA-512", "value": h_sha512.hexdigest(), "copyable": True},
+        ]
+        emit({"event": "infoModalResult", "title": "File Hashes", "path": ps, "lines": lines})
+    except Exception as e:
+        emit({"event": "error", "message": f"Hash computation failed: {e}"})
+    finally:
+        emit({"event": "busyDone"})
+
+
+def handle_signing_info(cmd):
+    ps = cmd.get("path", "")
+    p = Path(ps)
+    if not p.exists():
+        return
+    lines = [{"label": "Path", "value": ps}]
+    try:
+        st = p.lstat()
+        lines.append({"label": "Permissions", "value": stat.filemode(st.st_mode)})
+        try:
+            import pwd, grp
+            lines.append({"label": "Owner", "value": f"{pwd.getpwuid(st.st_uid).pw_name}:{grp.getgrgid(st.st_gid).gr_name}"})
+        except Exception:
+            lines.append({"label": "Owner UID:GID", "value": f"{st.st_uid}:{st.st_gid}"})
+    except OSError:
+        pass
+
+    if shutil.which("file"):
+        try:
+            r = subprocess.run(["file", "-b", ps], capture_output=True, text=True, timeout=3)
+            if r.returncode == 0 and r.stdout.strip():
+                lines.append({"label": "Format", "value": r.stdout.strip()})
+        except Exception:
+            pass
+
+    # Check GPG signature if .sig / .asc sidecar exists
+    sig_status = "No detached GPG/codesign signature found"
+    for ext in (".sig", ".asc"):
+        sig_p = Path(ps + ext)
+        if sig_p.is_file() and shutil.which("gpg"):
+            try:
+                r = subprocess.run(["gpg", "--verify", str(sig_p), ps], capture_output=True, text=True, timeout=5)
+                sig_status = (r.stderr or r.stdout or "").strip() or ("Valid GPG signature" if r.returncode == 0 else "Invalid GPG signature")
+            except Exception as e:
+                sig_status = str(e)
+            break
+    if p.suffix.lower() == ".deb" and shutil.which("dpkg-sig"):
+        try:
+            r = subprocess.run(["dpkg-sig", "--verify", ps], capture_output=True, text=True, timeout=5)
+            sig_status = (r.stdout or r.stderr or "").strip() or sig_status
+        except Exception:
+            pass
+    lines.append({"label": "Signature", "value": sig_status})
+    if p.is_file():
+        try:
+            h = hashlib.sha256()
+            with open(p, "rb") as f:
+                while chunk := f.read(1048576):
+                    h.update(chunk)
+            lines.append({"label": "SHA-256", "value": h.hexdigest(), "copyable": True})
+        except Exception:
+            pass
+    emit({"event": "infoModalResult", "title": "Signing Info", "path": ps, "lines": lines})
+
+
+def handle_file_info(cmd):
+    ps = cmd.get("path", "")
+    p = Path(ps)
+    if not p.exists():
+        return
+    lines = [{"label": "Name", "value": p.name}, {"label": "Path", "value": ps, "copyable": True}]
+    try:
+        st = p.lstat()
+        lines.append({"label": "Kind", "value": kind_for(p, p.is_dir())})
+        lines.append({"label": "Size", "value": f"{st.st_size:,} bytes ({format_size(st.st_size)})"})
+        lines.append({"label": "Permissions", "value": f"{stat.filemode(st.st_mode)} ({oct(stat.S_IMODE(st.st_mode))})"})
+        lines.append({"label": "Inode / Links", "value": f"{st.st_ino} ({st.st_nlink} link{'s' if st.st_nlink != 1 else ''})"})
+        if stat.S_ISLNK(st.st_mode):
+            lines.append({"label": "Symlink Target", "value": os.readlink(ps), "copyable": True})
+    except OSError:
+        pass
+    mime, _ = mimetypes.guess_type(ps)
+    if mime:
+        lines.append({"label": "MIME Type", "value": mime})
+    if shutil.which("file"):
+        try:
+            r = subprocess.run(["file", "-b", ps], capture_output=True, text=True, timeout=3)
+            if r.returncode == 0 and r.stdout.strip():
+                lines.append({"label": "Magic / Type", "value": r.stdout.strip()})
+        except Exception:
+            pass
+    emit({"event": "infoModalResult", "title": "File Info", "path": ps, "lines": lines})
+
+
+def handle_duplicate_as_mp4(cmd):
+    ps = cmd.get("path", "")
+    p = Path(ps)
+    if not p.is_file():
+        return
+    if not shutil.which("ffmpeg"):
+        emit({"event": "error", "message": "ffmpeg is not installed on this system"})
+        return
+    out = p.parent / f"{p.stem}.mp4"
+    i = 2
+    while out.exists():
+        out = p.parent / f"{p.stem} {i}.mp4"
+        i += 1
+    emit({"event": "busy", "label": f"Converting {p.name} to MP4…"})
+    try:
+        res = subprocess.run(
+            ["ffmpeg", "-y", "-i", str(p), "-c:v", "libx264", "-preset", "fast", "-crf", "22", "-c:a", "aac", str(out)],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300,
+        )
+        if res.returncode != 0:
+            emit({"event": "error", "message": res.stderr.splitlines()[-1] if res.stderr else "MP4 conversion failed"})
+            return
+        emit({"event": "mutated", "path": str(p.parent), "select": str(out)})
+        emit({"event": "busyDone", "label": f"Created {out.name}"})
+    except Exception as e:
+        emit({"event": "error", "message": f"MP4 conversion failed: {e}"})
+    finally:
+        emit({"event": "busyDone"})
+
+
+def _detect_hfs_tool():
+    for tool in ("zstd", "btrfs", "pigz", "gzip", "zip"):
+        if shutil.which(tool):
+            return tool
+    return "zip"
+
+
+def handle_hfs_compress(cmd):
+    paths = [Path(p) for p in cmd.get("paths", []) if Path(p).exists()]
+    if not paths:
+        return
+    tool = _detect_hfs_tool()
+    parent = paths[0].parent
+    emit({"event": "busy", "label": f"Compressing with {tool}…"})
+    try:
+        if tool == "btrfs" and len(paths) == 1:
+            subprocess.run(["btrfs", "filesystem", "defragment", "-r", "-czstd", str(paths[0])], capture_output=True, timeout=60)
+            emit({"event": "busyDone", "label": f"Compressed {paths[0].name} using btrfs (zstd)"})
+            return
+        if tool == "zstd" and len(paths) == 1 and paths[0].is_file():
+            out = parent / f"{paths[0].name}.zst"
+            i = 2
+            while out.exists():
+                out = parent / f"{paths[0].name}.{i}.zst"
+                i += 1
+            res = subprocess.run(["zstd", "-q", "-f", str(paths[0]), "-o", str(out)], capture_output=True, text=True, timeout=120)
+            if res.returncode == 0:
+                emit({"event": "mutated", "path": str(parent), "select": str(out)})
+                emit({"event": "busyDone", "label": f"Created {out.name}"})
+                return
+        # Fallback: tar.zst / zip
+        out = parent / f"{paths[0].stem}.tar.zst" if tool == "zstd" else parent / f"{paths[0].stem}.zip"
+        i = 2
+        while out.exists():
+            out = parent / (f"{paths[0].stem} {i}.tar.zst" if tool == "zstd" else f"{paths[0].stem} {i}.zip")
+            i += 1
+        if tool == "zstd":
+            res = subprocess.run(["tar", "--zstd", "-cf", str(out)] + [p.name for p in paths], cwd=str(parent), capture_output=True, text=True, timeout=120)
+            if res.returncode != 0:
+                emit({"event": "error", "message": res.stderr.strip() or "zstd compression failed"})
+                return
+        else:
+            with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+                for p in paths:
+                    if p.is_dir():
+                        for rd, _, files in os.walk(p):
+                            for fn in files:
+                                fp = Path(rd) / fn
+                                zf.write(fp, fp.relative_to(parent))
+                    else:
+                        zf.write(p, p.name)
+        emit({"event": "mutated", "path": str(parent), "select": str(out)})
+        emit({"event": "busyDone", "label": f"Compressed using {tool}"})
+    except Exception as e:
+        emit({"event": "error", "message": f"Compression failed: {e}"})
+    finally:
+        emit({"event": "busyDone"})
+
+
+def handle_new_file_from_clipboard(cmd):
+    dest_str = cmd.get("dest", "")
+    dest = Path(dest_str) if dest_str else HOME
+    if not dest.is_dir():
+        emit({"event": "error", "message": "Cannot create file in this location"})
+        return
+    if not shutil.which("wl-paste"):
+        emit({"event": "error", "message": "wl-paste is not installed"})
+        return
+    try:
+        types_res = subprocess.run(["wl-paste", "--list-types"], capture_output=True, text=True, timeout=2)
+        types = set(types_res.stdout.splitlines()) if types_res.returncode == 0 else set()
+        if "image/png" in types:
+            out = dest / "Clipboard Image.png"
+            i = 2
+            while out.exists():
+                out = dest / f"Clipboard Image {i}.png"
+                i += 1
+            raw = subprocess.run(["wl-paste", "--type", "image/png"], capture_output=True, timeout=4)
+            if raw.returncode == 0 and raw.stdout:
+                out.write_bytes(raw.stdout)
+                emit({"event": "mutated", "path": str(dest), "select": str(out)})
+                emit({"event": "busyDone", "label": f"Created {out.name}"})
+                return
+        txt_res = subprocess.run(["wl-paste", "--no-newline"], capture_output=True, text=True, timeout=2)
+        if txt_res.returncode == 0 and txt_res.stdout:
+            out = dest / "Clipboard.txt"
+            i = 2
+            while out.exists():
+                out = dest / f"Clipboard {i}.txt"
+                i += 1
+            out.write_text(txt_res.stdout, encoding="utf-8")
+            emit({"event": "mutated", "path": str(dest), "select": str(out)})
+            emit({"event": "busyDone", "label": f"Created {out.name}"})
+        else:
+            emit({"event": "error", "message": "Clipboard is empty"})
+    except Exception as e:
+        emit({"event": "error", "message": f"Clipboard read failed: {e}"})
+
+
+def handle_time_machine(cmd):
+    ps = cmd.get("path", "")
+    p = Path(ps)
+    lines = [{"label": "Target", "value": ps}]
+    found_snaps = []
+    # Check common snapshot locations (btrfs /.snapshots, /home/.snapshots, /timeshift/snapshots)
+    for snap_root in (Path("/.snapshots"), Path("/home/.snapshots"), Path("/timeshift/snapshots")):
+        if snap_root.is_dir():
+            try:
+                for entry in sorted(snap_root.iterdir(), reverse=True)[:10]:
+                    # Check relative path inside snapshot
+                    rel = ps.lstrip("/")
+                    cand = entry / "snapshot" / rel
+                    if not cand.exists():
+                        cand = entry / rel
+                    if cand.exists():
+                        found_snaps.append(str(cand))
+            except OSError:
+                pass
+    if found_snaps:
+        for idx, sp in enumerate(found_snaps[:8]):
+            lines.append({"label": f"Snapshot {idx + 1}", "value": sp, "copyable": True})
+    else:
+        lines.append({"label": "Snapshots", "value": "No local Time Machine / Btrfs snapshots found for this path."})
+    emit({"event": "infoModalResult", "title": "Time Machine Snapshots", "path": ps, "lines": lines})
+
+
+def handle_quick_action(cmd):
+    action = cmd.get("action", "")
+    paths = [Path(p) for p in cmd.get("paths", []) if Path(p).exists()]
+    if not paths:
+        return
+    parent = str(paths[0].parent)
+    if action in ("rotateLeft", "rotateRight"):
+        try:
+            from PIL import Image
+            angle = 90 if action == "rotateLeft" else -90
+            for p in paths:
+                if p.suffix.lower() in IMAGE_EXTS and p.suffix.lower() != ".svg":
+                    with Image.open(p) as im:
+                        im.rotate(angle, expand=True).save(p)
+            emit({"event": "mutated", "path": parent})
+            emit({"event": "busyDone", "label": "Rotated image"})
+        except Exception as e:
+            emit({"event": "error", "message": f"Rotate failed: {e}"})
+    elif action == "createPdf":
+        try:
+            from PIL import Image
+            imgs = []
+            for p in paths:
+                if p.suffix.lower() in IMAGE_EXTS and p.suffix.lower() != ".svg":
+                    imgs.append(Image.open(p).convert("RGB"))
+            if not imgs:
+                emit({"event": "error", "message": "Select image files to create a PDF"})
+                return
+            out = paths[0].parent / f"{paths[0].stem}.pdf"
+            i = 2
+            while out.exists():
+                out = paths[0].parent / f"{paths[0].stem} {i}.pdf"
+                i += 1
+            imgs[0].save(out, save_all=True, append_images=imgs[1:])
+            emit({"event": "mutated", "path": parent, "select": str(out)})
+            emit({"event": "busyDone", "label": f"Created {out.name}"})
+        except Exception as e:
+            emit({"event": "error", "message": f"Create PDF failed: {e}"})
+    elif action in ("toPng", "toJpg"):
+        try:
+            from PIL import Image
+            ext = ".png" if action == "toPng" else ".jpg"
+            last_out = ""
+            for p in paths:
+                if p.suffix.lower() in IMAGE_EXTS and p.suffix.lower() != ".svg":
+                    out = p.parent / f"{p.stem}{ext}"
+                    i = 2
+                    while out.exists():
+                        out = p.parent / f"{p.stem} {i}{ext}"
+                        i += 1
+                    with Image.open(p) as im:
+                        if ext == ".jpg":
+                            im.convert("RGB").save(out, "JPEG", quality=92)
+                        else:
+                            im.save(out, "PNG")
+                    last_out = str(out)
+            if last_out:
+                emit({"event": "mutated", "path": parent, "select": last_out})
+                emit({"event": "busyDone", "label": f"Converted to {ext.upper().lstrip('.')}"})
+        except Exception as e:
+            emit({"event": "error", "message": f"Convert failed: {e}"})
+    elif action == "toggleExec":
+        for p in paths:
+            if p.is_file():
+                mode = p.stat().st_mode
+                is_exec = bool(mode & stat.S_IXUSR)
+                p.chmod(mode & ~0o111 if is_exec else mode | 0o755)
+        emit({"event": "mutated", "path": parent})
+        emit({"event": "busyDone", "label": "Updated executable permission"})
+    elif action == "folderSize":
+        total_bytes = 0
+        total_files = 0
+        for p in paths:
+            if p.is_file():
+                total_bytes += p.stat().st_size
+                total_files += 1
+            elif p.is_dir():
+                for rd, _, files in os.walk(p):
+                    for fn in files:
+                        try:
+                            total_bytes += (Path(rd) / fn).stat().st_size
+                            total_files += 1
+                        except OSError:
+                            pass
+        emit({
+            "event": "infoModalResult",
+            "title": "Folder Size",
+            "path": str(paths[0]),
+            "lines": [
+                {"label": "Items", "value": f"{total_files:,} files"},
+                {"label": "Total Size", "value": f"{total_bytes:,} bytes ({format_size(total_bytes)})"},
+            ],
+        })
+
+
+def handle_restore_trash(cmd):
+    paths = cmd.get("paths", [])
+    for ps in paths:
+        p = Path(ps)
+        if not p.exists():
+            continue
+        info_file = TRASH_INFO / f"{p.name}.trashinfo"
+        orig_path = None
+        if info_file.is_file():
+            try:
+                for line in info_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.startswith("Path="):
+                        orig_path = Path(unquote(line[5:].strip()))
+                        break
+            except Exception:
+                pass
+        if orig_path and orig_path.parent.is_dir():
+            dst = orig_path
+            if dst.exists():
+                dst = orig_path.parent / f"{orig_path.stem} restored{orig_path.suffix}"
+            shutil.move(str(p), str(dst))
+            info_file.unlink(missing_ok=True)
+    emit({"event": "mutated", "path": "finder://trash"})
+
+
+def handle_delete_permanently(cmd):
+    paths = cmd.get("paths", [])
+    parent = ""
+    for ps in paths:
+        p = Path(ps)
+        if not p.exists() and not p.is_symlink():
+            continue
+        parent = str(p.parent)
+        if p.is_dir() and not p.is_symlink():
+            shutil.rmtree(p, ignore_errors=True)
+        else:
+            p.unlink(missing_ok=True)
+        info_file = TRASH_INFO / f"{p.name}.trashinfo"
+        info_file.unlink(missing_ok=True)
+    emit({"event": "mutated", "path": parent or "finder://trash"})
+
+
 def main():
     bg_threads = []
     def run_bg(fn, c):
@@ -1677,6 +2323,32 @@ def main():
                 handle_bulk_rename(cmd)
             elif op == "duplicate":
                 handle_duplicate(cmd)
+            elif op == "makeAlias":
+                handle_make_alias(cmd)
+            elif op == "createCleanZip":
+                run_bg(handle_create_clean_zip, cmd)
+            elif op == "touch":
+                handle_touch(cmd)
+            elif op == "hashes":
+                run_bg(handle_hashes, cmd)
+            elif op == "signingInfo":
+                run_bg(handle_signing_info, cmd)
+            elif op == "fileInfo":
+                run_bg(handle_file_info, cmd)
+            elif op == "duplicateAsMp4":
+                run_bg(handle_duplicate_as_mp4, cmd)
+            elif op == "hfsCompress":
+                run_bg(handle_hfs_compress, cmd)
+            elif op == "newFileFromClipboard":
+                handle_new_file_from_clipboard(cmd)
+            elif op == "timeMachine":
+                run_bg(handle_time_machine, cmd)
+            elif op == "quickAction":
+                run_bg(handle_quick_action, cmd)
+            elif op == "restoreTrash":
+                handle_restore_trash(cmd)
+            elif op == "deletePermanently":
+                handle_delete_permanently(cmd)
             elif op == "trash":
                 handle_trash(cmd)
             elif op == "emptyTrash":

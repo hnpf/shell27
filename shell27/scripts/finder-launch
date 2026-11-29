@@ -7,38 +7,58 @@ FINDER_QML="$(dirname "$SCRIPT_DIR")/Finder.qml"
 TARGET="${1:-}"
 if [[ "$TARGET" == file://* ]]; then
     TARGET="${TARGET#file://}"
-    TARGET="$(python3 -c 'import urllib.parse, sys; print(urllib.parse.unquote(sys.argv[1]))' "$TARGET")"
+    # Decode percent-encoded URIs in pure bash (avoids python3 startup cost).
+    decoded=""
+    while [[ -n "$TARGET" ]]; do
+        case "$TARGET" in
+            %[0-9A-Fa-f][0-9A-Fa-f]*)
+                printf -v ch "\\x${TARGET:1:2}"
+                decoded+="$ch"
+                TARGET="${TARGET:3}"
+                ;;
+            *)
+                decoded+="${TARGET:0:1}"
+                TARGET="${TARGET:1}"
+                ;;
+        esac
+    done
+    TARGET="$decoded"
 fi
 
-# Fast path 1: reuse already-running standalone Finder instance via IPC (<30ms)
-if qs ipc -p "$FINDER_QML" call finder open "$TARGET" >/dev/null 2>&1; then
+# Fast path: try both IPC endpoints in parallel (standalone + shell27-embedded).
+# Wait for each so a fast failure on one doesn't kill an in-flight success on the other.
+_p1="" _p2=""
+qs ipc -p "$FINDER_QML" call finder open "$TARGET" &>/dev/null &
+_p1=$!
+qs -c shell27 ipc call finder open "$TARGET" &>/dev/null &
+_p2=$!
+
+if wait "$_p1" 2>/dev/null; then
+    kill "$_p2" 2>/dev/null || true
+    wait "$_p2" 2>/dev/null || true
+    exit 0
+fi
+if wait "$_p2" 2>/dev/null; then
     exit 0
 fi
 
-# Fast path 2: reuse warm Finder instance inside shell27 via IPC (<30ms)
-if qs -c shell27 ipc call finder open "$TARGET" >/dev/null 2>&1; then
-    exit 0
-fi
-
-# Shell startup can cause several xdg-open/portal requests at once.  Without a
-# gate, every request sees IPC unavailable during Finder's first few frames and
-# starts its own standalone process.  Serialize that narrow cold-start window
-# and check IPC once more after the first instance has had time to register.
+# Serialize cold-start attempts so parallel xdg-open calls don't each spawn
+# their own Finder process.
 finder_runtime_dir="${XDG_RUNTIME_DIR:-/tmp}"
 finder_lock_file="$finder_runtime_dir/shell27-finder-launch.lock"
 mkdir -p "$finder_runtime_dir"
 exec 9>"$finder_lock_file"
 flock -w 6 9
 
-if qs ipc -p "$FINDER_QML" call finder open "$TARGET" >/dev/null 2>&1; then
+# After acquiring the lock, the first spawner may have already registered.
+if qs ipc -p "$FINDER_QML" call finder open "$TARGET" &>/dev/null; then
     exit 0
 fi
-if qs -c shell27 ipc call finder open "$TARGET" >/dev/null 2>&1; then
+if qs -c shell27 ipc call finder open "$TARGET" &>/dev/null; then
     exit 0
 fi
 
-# Cold-boot fallback.  The lock remains held by this process until Finder has
-# registered its IPC endpoint, preventing duplicate windows during recovery.
+# Cold-boot fallback.
 if [[ -n "$TARGET" ]]; then
     export FINDER_INITIAL_PATH="$TARGET"
 fi
