@@ -156,6 +156,10 @@ Scope {
     property bool tagsModalOpen: false
     property bool shareModalOpen: false
     property bool moveModalOpen: false
+    property var pasteConflict: null
+    property string pasteResolution: "replace"
+    property bool pasteApplyAll: false
+    property string pasteNewName: ""
     property string openWithMime: ""
     property string openWithSearch: ""
     property int openWithSelectedIdx: 0
@@ -1247,6 +1251,13 @@ Scope {
             clipboardPaths = [];
             clipboardMode = "copy";
             selectedPaths = [];
+        } else if (ev.event === "pasteConflict") {
+            pasteConflict = ev;
+            pasteResolution = ev.mergeAllowed ? "merge" : "replace";
+            pasteApplyAll = false;
+            pasteNewName = (ev.sourceInfo && ev.sourceInfo.name) || "";
+        } else if (ev.event === "pasteFinished") {
+            if (pasteConflict && pasteConflict.transferId === ev.transferId) pasteConflict = null;
         } else if (ev.event === "previewText") {
             previewTextContent = ev.text || "";
         } else if (ev.event === "appsList") {
@@ -5123,6 +5134,160 @@ Scope {
                                         } else if (modelData.id === "zip") {
                                             root.openCompressFor(root.selectedPaths);
                                         }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // COPY / MOVE CONFLICT
+            Item {
+                id: pasteConflictOverlay
+                anchors.fill: parent
+                z: 650
+                visible: root.pasteConflict !== null
+                Rectangle {
+                    anchors.fill: parent
+                    color: "transparent"
+                    MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons }
+                }
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: Math.min(390, parent.width - 28); height: conflictColumn.implicitHeight + 32
+                    radius: 12
+                    color: root.darkMode ? "#29292D" : "#FFFFFF"
+                    border.width: 1; border.color: root.lineCol
+                    Column {
+                        id: conflictColumn
+                        anchors.fill: parent; anchors.margins: 16; spacing: 10
+                        Text {
+                            width: parent.width
+                            text: root.pasteConflict ? (root.pasteConflict.mode === "move" ? "Move conflict" : "Copy conflict") : ""
+                            color: root.textPrimary; font.family: Fonts.forWeight(Font.Bold, root.fam); font.pixelSize: 15; font.weight: Font.Bold
+                        }
+                        Text {
+                            width: parent.width
+                            text: root.pasteConflict ? ("A file or folder named \"" + root.pasteConflict.destinationInfo.name + "\" already exists at the destination.") : ""
+                            wrapMode: Text.Wrap; color: root.textMuted; font.family: root.fam; font.pixelSize: 12
+                        }
+                        Row {
+                            width: parent.width; spacing: 8
+                            Repeater {
+                                model: [
+                                    { id: "source", title: "Incoming", data: root.pasteConflict ? root.pasteConflict.sourceInfo : ({}) },
+                                    { id: "destination", title: "Existing", data: root.pasteConflict ? root.pasteConflict.destinationInfo : ({}) }
+                                ]
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    width: (conflictColumn.width - 8) / 2; height: 82; radius: 8
+                                    color: root.pillBg
+                                    Column {
+                                        anchors.fill: parent; anchors.margins: 9; spacing: 4
+                                        Text { text: modelData.title; color: root.textMuted; font.family: root.fam; font.pixelSize: 10; font.weight: Font.DemiBold }
+                                        Text { width: parent.width; text: modelData.data.name || ""; color: root.textPrimary; font.family: root.fam; font.pixelSize: 11; elide: Text.ElideMiddle }
+                                        Text {
+                                            text: (modelData.data.isDir ? "Folder" : "File") + "  ·  " + root.humanSize(Number(modelData.data.size || 0))
+                                            color: root.textMuted; font.family: root.fam; font.pixelSize: 10
+                                        }
+                                        Text {
+                                            text: modelData.data.modified ? Qt.formatDateTime(new Date(Number(modelData.data.modified) * 1000), "d MMM yyyy, HH:mm") : ""
+                                            color: root.textMuted; font.family: root.fam; font.pixelSize: 10
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Rectangle {
+                            visible: root.pasteConflict && root.pasteConflict.differences && root.pasteConflict.differences.kind === "text"
+                            width: parent.width; height: Math.min(108, diffText.implicitHeight + 14); radius: 7
+                            color: root.darkMode ? "#1E1E20" : "#F1F2F5"
+                            Text {
+                                id: diffText
+                                anchors.fill: parent; anchors.margins: 7
+                                text: root.pasteConflict && root.pasteConflict.differences ? root.pasteConflict.differences.lines.join("\n") : ""
+                                color: root.textPrimary; font.family: "monospace"; font.pixelSize: 9
+                                wrapMode: Text.Wrap; elide: Text.ElideRight; maximumLineCount: 9
+                            }
+                        }
+                        Text {
+                            visible: root.pasteConflict && root.pasteConflict.differences && root.pasteConflict.differences.kind === "folder"
+                            width: parent.width
+                            text: {
+                                var d = root.pasteConflict ? root.pasteConflict.differences : null;
+                                if (!d) return "";
+                                return "Folder differences: " + d.onlyIncoming.length + " incoming-only, " + d.onlyExisting.length + " existing-only, " + d.inBoth.length + " matching names"
+                                    + (d.inBoth.length ? "\nConflicting names: " + d.inBoth.slice(0, 8).join(", ") : "");
+                            }
+                            color: root.textMuted; font.family: root.fam; font.pixelSize: 10; wrapMode: Text.Wrap
+                        }
+                        ComboBox {
+                            id: conflictChoice
+                            width: parent.width; height: 32
+                            model: root.pasteConflict && root.pasteConflict.mergeAllowed
+                                ? [{ id: "replace", label: "Replace existing item" }, { id: "merge", label: "Merge folders" }, { id: "keepBoth", label: "Keep both with a new name" }, { id: "skip", label: "Skip this item" }]
+                                : [{ id: "replace", label: "Replace existing item" }, { id: "keepBoth", label: "Keep both with a new name" }, { id: "skip", label: "Skip this item" }]
+                            textRole: "label"
+                            currentIndex: {
+                                for (var i = 0; i < model.length; i++) if (model[i].id === root.pasteResolution) return i;
+                                return 0;
+                            }
+                            onActivated: index => {
+                                root.pasteResolution = model[index].id;
+                                if (root.pasteResolution === "keepBoth" && !root.pasteNewName && root.pasteConflict)
+                                    root.pasteNewName = root.pasteConflict.sourceInfo.name;
+                            }
+                            contentItem: Text {
+                                leftPadding: 10; rightPadding: 28
+                                text: conflictChoice.displayText
+                                color: root.textPrimary; font.family: root.fam; font.pixelSize: 11; verticalAlignment: Text.AlignVCenter
+                                elide: Text.ElideRight
+                            }
+                            background: Rectangle { radius: 7; color: root.pillBg; border.width: 1; border.color: root.lineCol }
+                        }
+                        TextField {
+                            visible: root.pasteResolution === "keepBoth"
+                            width: parent.width; height: 32
+                            text: root.pasteNewName
+                            placeholderText: "New destination name"
+                            color: root.textPrimary; placeholderTextColor: root.textMuted
+                            font.family: root.fam; font.pixelSize: 12
+                            background: Rectangle { color: root.darkMode ? "#1E1E20" : "white"; radius: 7; border.width: 1; border.color: root.lineCol }
+                            onTextChanged: root.pasteNewName = text
+                        }
+                        Row {
+                            width: parent.width; spacing: 6
+                            Rectangle {
+                                width: 18; height: 18; radius: 4; anchors.verticalCenter: parent.verticalCenter
+                                color: root.pasteApplyAll ? root.accentBlue : "transparent"
+                                border.width: 1; border.color: root.darkMode ? Qt.rgba(1, 1, 1, 0.55) : Qt.rgba(0, 0, 0, 0.42)
+                                Text { anchors.centerIn: parent; text: root.pasteApplyAll ? "✓" : ""; color: "white"; font.pixelSize: 12; font.weight: Font.Bold }
+                                MouseArea {
+                                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.pasteApplyAll = !root.pasteApplyAll
+                                }
+                            }
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: "Apply this choice to all conflicts"
+                                color: root.textPrimary; font.family: root.fam; font.pixelSize: 11
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.pasteApplyAll = !root.pasteApplyAll }
+                            }
+                        }
+                        Row {
+                            width: parent.width; spacing: 8
+                            Item { width: parent.width - 92; height: 32 }
+                            Rectangle {
+                                width: 92; height: 32; radius: 8; color: root.accentBlue
+                                Text { anchors.centerIn: parent; text: "Continue"; color: "white"; font.family: root.fam; font.pixelSize: 12; font.weight: Font.DemiBold }
+                                MouseArea {
+                                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        if (!root.pasteConflict) return;
+                                        root.send({ op: "resolvePaste", transferId: root.pasteConflict.transferId,
+                                            choice: root.pasteResolution, applyAll: root.pasteApplyAll, newName: root.pasteNewName });
+                                        root.pasteConflict = null;
                                     }
                                 }
                             }

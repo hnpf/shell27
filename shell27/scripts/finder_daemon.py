@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import concurrent.futures
+import difflib
 import hashlib
 import json
 import mimetypes
@@ -36,6 +37,7 @@ SIDEBAR_LOCK = threading.RLock()
 CONFIG_LOCK = threading.RLock()
 THUMB_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4)
 THUMB_INFLIGHT = set()
+PENDING_PASTES = {}
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".ico", ".avif"}
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
@@ -1587,31 +1589,84 @@ def handle_extract(cmd):
         emit({"event": "busyDone"})
 
 
-def handle_paste(cmd):
-    mode = cmd.get("mode", "copy")
-    sources = cmd.get("sources", [])
-    dest = Path(cmd.get("dest", ""))
-    if not dest.is_dir():
-        return
-    source_parents = set()
-    for ps in sources:
-        src = Path(ps)
-        if not src.exists() or (src.parent == dest and mode == "move"):
-            continue
-        source_parents.add(str(src.parent))
-        dst = dest / src.name
-        i = 2
-        while dst.exists():
-            dst = dest / f"{src.stem} {i}{src.suffix}"
-            i += 1
-        if mode == "move":
-            shutil.move(str(src), str(dst))
-        elif src.is_dir():
-            shutil.copytree(str(src), str(dst))
-        else:
-            shutil.copy2(str(src), str(dst))
-    # After a move, clear the clipboard so the user can't accidentally re-move.
+def _paste_info(path):
+    try:
+        st = path.stat()
+        info = {
+            "name": path.name,
+            "isDir": path.is_dir(),
+            "size": st.st_size,
+            "modified": int(st.st_mtime),
+        }
+        if path.is_dir():
+            try:
+                info["children"] = sorted(child.name for child in path.iterdir())[:200]
+            except OSError:
+                info["children"] = []
+        return info
+    except OSError:
+        return {"name": path.name, "isDir": path.is_dir(), "size": 0, "modified": 0}
+
+
+def _paste_differences(source, destination):
+    if source.is_dir() and destination.is_dir():
+        try:
+            left = {child.name for child in source.iterdir()}
+            right = {child.name for child in destination.iterdir()}
+            return {"kind": "folder", "onlyIncoming": sorted(left - right)[:80], "onlyExisting": sorted(right - left)[:80],
+                    "inBoth": sorted(left & right)[:80]}
+        except OSError:
+            return {"kind": "folder", "onlyIncoming": [], "onlyExisting": [], "inBoth": []}
+    try:
+        if source.stat().st_size > 131072 or destination.stat().st_size > 131072:
+            return {"kind": "binary", "same": False}
+        left = source.read_bytes()
+        right = destination.read_bytes()
+        if left == right:
+            return {"kind": "same", "same": True}
+        if b"\0" in left or b"\0" in right:
+            return {"kind": "binary", "same": False}
+        left_lines = left.decode("utf-8", errors="replace").splitlines()
+        right_lines = right.decode("utf-8", errors="replace").splitlines()
+        diff = list(difflib.unified_diff(right_lines, left_lines, fromfile="Existing", tofile="Incoming", lineterm=""))
+        return {"kind": "text", "same": False, "lines": diff[:80]}
+    except OSError:
+        return {"kind": "binary", "same": False}
+
+
+def _unique_paste_path(path):
+    suffix = "".join(path.suffixes)
+    stem = path.name[:-len(suffix)] if suffix else path.name
+    index = 1
+    while True:
+        extra = " copy" if index == 1 else f" copy {index}"
+        candidate = path.with_name(f"{stem}{extra}{suffix}")
+        if not candidate.exists() and not candidate.is_symlink():
+            return candidate
+        index += 1
+
+
+def _remove_paste_target(path):
+    if path.is_symlink() or not path.is_dir():
+        path.unlink()
+    else:
+        shutil.rmtree(path)
+
+
+def _copy_or_move_paste(src, dst, mode):
     if mode == "move":
+        shutil.move(str(src), str(dst))
+    elif src.is_symlink():
+        shutil.copy2(src, dst, follow_symlinks=False)
+    elif src.is_dir():
+        shutil.copytree(src, dst)
+    else:
+        shutil.copy2(src, dst)
+
+
+def _finish_paste(transfer_id, state):
+    PENDING_PASTES.pop(transfer_id, None)
+    if state["mode"] == "move":
         try:
             tmp = CLIPBOARD_PATH.with_name(CLIPBOARD_PATH.name + ".tmp")
             tmp.write_text(json.dumps({"paths": [], "mode": "copy"}), encoding="utf-8")
@@ -1619,11 +1674,119 @@ def handle_paste(cmd):
         except Exception:
             pass
         emit({"event": "clipboardCleared"})
-    emit({"event": "mutated", "path": str(dest)})
-    # Also refresh the source folder(s) so moved-away items disappear.
-    for sp in source_parents:
-        if sp != str(dest):
-            emit({"event": "mutated", "path": sp})
+    emit({"event": "mutated", "path": str(state["dest"])})
+    for parent in state["sourceParents"]:
+        if parent != str(state["dest"]):
+            emit({"event": "mutated", "path": parent})
+    emit({"event": "pasteFinished", "transferId": transfer_id})
+
+
+def _apply_paste_choice(state, task, choice, new_name=""):
+    src, dst, mode = task["src"], task["dst"], state["mode"]
+    if choice == "skip":
+        return
+    if choice == "merge":
+        if not src.is_dir() or not dst.is_dir() or src.is_symlink() or dst.is_symlink():
+            return
+        children = [{"src": child, "dst": dst / child.name} for child in sorted(src.iterdir(), key=lambda p: p.name.casefold())]
+        if mode == "move":
+            children.append({"src": src, "dst": dst, "cleanup": True})
+        state["tasks"] = children + state["tasks"]
+        return
+    if choice == "replace":
+        _remove_paste_target(dst)
+    elif choice == "keepBoth":
+        name = str(new_name or "").strip()
+        if name and name not in (".", "..") and "/" not in name and "\\" not in name:
+            candidate = dst.with_name(name)
+            dst = candidate if not candidate.exists() and not candidate.is_symlink() else _unique_paste_path(candidate)
+        else:
+            dst = _unique_paste_path(dst)
+    _copy_or_move_paste(src, dst, mode)
+
+
+def _advance_paste(transfer_id):
+    state = PENDING_PASTES.get(transfer_id)
+    if not state:
+        return
+    while state["tasks"]:
+        task = state["tasks"].pop(0)
+        src, dst = task["src"], task["dst"]
+        if task.get("cleanup"):
+            try:
+                src.rmdir()
+            except OSError:
+                pass
+            continue
+        if not src.exists() and not src.is_symlink():
+            continue
+        if state["mode"] == "move" and src.parent == dst.parent:
+            continue
+        state["sourceParents"].add(str(src.parent))
+        if not dst.exists() and not dst.is_symlink():
+            _copy_or_move_paste(src, dst, state["mode"])
+            continue
+        choice = state.get("applyAll")
+        if choice:
+            _apply_paste_choice(state, task, choice)
+            continue
+        state["current"] = task
+        emit({
+            "event": "pasteConflict",
+            "transferId": transfer_id,
+            "mode": state["mode"],
+            "source": str(src),
+            "destination": str(dst),
+            "sourceInfo": _paste_info(src),
+            "destinationInfo": _paste_info(dst),
+            "differences": _paste_differences(src, dst),
+            "mergeAllowed": src.is_dir() and dst.is_dir() and not src.is_symlink() and not dst.is_symlink(),
+        })
+        return
+    _finish_paste(transfer_id, state)
+
+
+def handle_paste(cmd):
+    mode = "move" if cmd.get("mode") == "move" else "copy"
+    dest = Path(cmd.get("dest", ""))
+    if not dest.is_dir():
+        emit({"event": "error", "message": f"Destination folder does not exist: {dest}"})
+        return
+    tasks = []
+    dest_real = dest.resolve()
+    for path_str in cmd.get("sources", []):
+        src = Path(path_str)
+        try:
+            src_real = src.resolve()
+            if src_real == dest_real or (src.is_dir() and os.path.commonpath((str(dest_real), str(src_real))) == str(src_real)):
+                continue
+        except (OSError, ValueError):
+            continue
+        tasks.append({"src": src, "dst": dest / src.name})
+    transfer_id = str(cmd.get("transferId") or f"{time.time_ns()}-{threading.get_ident()}")
+    PENDING_PASTES[transfer_id] = {
+        "mode": mode,
+        "dest": dest,
+        "tasks": tasks,
+        "sourceParents": set(),
+        "applyAll": None,
+    }
+    _advance_paste(transfer_id)
+
+
+def handle_resolve_paste(cmd):
+    transfer_id = str(cmd.get("transferId", ""))
+    state = PENDING_PASTES.get(transfer_id)
+    if not state or not state.get("current"):
+        return
+    task = state.pop("current")
+    choice = cmd.get("choice", "skip")
+    if choice not in ("replace", "merge", "keepBoth", "skip"):
+        choice = "skip"
+    if cmd.get("applyAll"):
+        state["applyAll"] = choice
+    _apply_paste_choice(state, task, choice, cmd.get("newName", ""))
+    _advance_paste(transfer_id)
 
 
 def handle_clipboard_set(cmd):
@@ -2362,6 +2525,8 @@ def main():
                 handle_empty_trash(cmd)
             elif op == "paste":
                 handle_paste(cmd)
+            elif op == "resolvePaste":
+                handle_resolve_paste(cmd)
             elif op == "clipboardSet":
                 handle_clipboard_set(cmd)
             elif op == "clipboardGet":

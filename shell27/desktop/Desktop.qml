@@ -7,6 +7,7 @@
 //
 // All pointer handling is in ONE MouseArea per screen that hit-tests the icon grid; DesktopIcon.qml only draws.
 import QtQuick
+import QtQuick.Controls
 import "../components"
 import QtQuick.Effects
 import Quickshell
@@ -43,6 +44,10 @@ Scope {
     property var currentAction: null
     property var trashing: ({})
     property var pendingTrashPaths: []
+    property var pasteConflict: null
+    property string pasteResolution: "replace"
+    property bool pasteApplyAll: false
+    property string pasteNewName: ""
 
     // ── selection (path → true) ──
     property var selection: ({})
@@ -328,6 +333,12 @@ Scope {
         { name: "yellow", color: "#F7C948" }, { name: "green", color: "#5CCB6B" }, { name: "blue", color: "#4DA8EC" },
         { name: "purple", color: "#A66BE0" }, { name: "pink", color: "#F76FA3" }, { name: "gray", color: "#9AA0A8" }
     ]
+    readonly property var finderTags: [
+        { name: "Red", color: "#FF3B30", folderColor: "red" }, { name: "Orange", color: "#FF9500", folderColor: "orange" },
+        { name: "Yellow", color: "#FFCC00", folderColor: "yellow" }, { name: "Green", color: "#28CD41", folderColor: "green" },
+        { name: "Blue", color: "#007AFF", folderColor: "blue" }, { name: "Purple", color: "#AF52DE", folderColor: "purple" },
+        { name: "Gray", color: "#8E8E93", folderColor: "gray" }
+    ]
     readonly property string folderDir: home + "/.cache/shell27/desktop-folders"
     property bool folderIconsReady: false
     function folderSvg(c) {
@@ -510,13 +521,8 @@ Scope {
     }
 
     function copyDroppedFiles(paths) {
-        if (paths.length === 0 || dropProc.running) return;
-        dropProc.command = ["sh", "-c",
-            "d=\"$1\"; shift; mkdir -p \"$d\" || exit 1; "
-            + "for src do case \"$src\" in \"$d\"/*) continue;; esac; "
-            + "[ -e \"$src\" ] || [ -L \"$src\" ] || continue; cp -an -- \"$src\" \"$d/\" || exit $?; done",
-            "sh", root.dir].concat(paths);
-        dropProc.running = true;
+        if (paths.length === 0) return;
+        finderSend({ op: "paste", mode: "copy", sources: paths, dest: root.dir });
     }
 
 
@@ -618,10 +624,7 @@ Scope {
         rescan.restart();
     }
     function moveInto(srcPath, folderPath) { moveMany([srcPath], folderPath); }
-    function moveMany(paths, folderPath) {
-        Quickshell.execDetached(["sh", "-c", "d=\"$1\"; shift; for f in \"$@\"; do [ \"$f\" = \"$d\" ] || mv -- \"$f\" \"$d\"/; done", "sh", folderPath].concat(paths));
-        rescan.restart();
-    }
+    function moveMany(paths, folderPath) { finderSend({ op: "paste", mode: "move", sources: paths, dest: folderPath }); }
     function trash(path) { trashMany([path]); }
     function trashMany(paths) {
         if (paths.length === 0 || actionProc.running || trashDelay.running) return;
@@ -658,7 +661,37 @@ Scope {
     Timer { id: trashDelay; interval: 220; onTriggered: root.commitTrash() }
     Timer { id: rescan; interval: 400; onTriggered: root.scan() }
     Process { id: actionProc; onExited: code => root.finishAction(code) }
-    Process { id: dropProc; onExited: code => { if (code === 0) rescan.restart(); } }
+    Process {
+        id: finderDaemon
+        running: true
+        stdinEnabled: true
+        command: ["python3", decodeURIComponent(String(Qt.resolvedUrl("../scripts/finder_daemon.py")).replace(/^file:\/\//, ""))]
+        stdout: SplitParser {
+            onRead: line => {
+                try {
+                    var ev = JSON.parse(line);
+                    if (ev.event === "mutated") rescan.restart();
+                    else if (ev.event === "pasteConflict") {
+                        root.pasteConflict = ev;
+                        root.pasteResolution = ev.mergeAllowed ? "merge" : "replace";
+                        root.pasteApplyAll = false;
+                        root.pasteNewName = ev.sourceInfo ? ev.sourceInfo.name : "";
+                    } else if (ev.event === "pasteFinished" && root.pasteConflict && root.pasteConflict.transferId === ev.transferId) {
+                        root.pasteConflict = null;
+                    }
+                } catch (e) {}
+            }
+        }
+    }
+    function finderSend(payload) {
+        if (finderDaemon.running) finderDaemon.write(JSON.stringify(payload) + "\n");
+    }
+    function resolvePasteConflict() {
+        if (!pasteConflict) return;
+        finderSend({ op: "resolvePaste", transferId: pasteConflict.transferId, choice: pasteResolution,
+            applyAll: pasteApplyAll, newName: pasteNewName });
+        pasteConflict = null;
+    }
     Timer { interval: 3000; repeat: true; running: root.enabled; triggeredOnStart: true; onTriggered: root.scan() }
 
     Variants {
@@ -1035,7 +1068,7 @@ Scope {
                     tailH: 0
                     tailTipR: 0
                     readonly property real pad: Math.round(5 * k)
-                    width: 224 * k
+                    width: 252 * k
                     bodyH: col.height + 2 * pad
                     // Holding the Scope here keeps the menu's actions working: looking "root" up from inside the
                     // delegate's handler fails at runtime, which is what used to make Move to Trash do nothing.
@@ -1057,6 +1090,7 @@ Scope {
                     // The rows are fixed when the menu opens and kept until it has finished fading out. They used to be bound to `item`,
                     // so on dismiss (item → undefined) the menu turned into the empty-desktop menu for the length of its fade-out.
                     property var menuModel: []
+                    property var menuStack: []
                     function buildModel(it) {
                         var a = dctx.app, hasDir = a.selectedItems().some(function (x) { return x.isDir; });
                         if (it && it.actionChooser) {
@@ -1072,41 +1106,132 @@ Scope {
                         if (it && it.isTrash) return [{ t: "Open Trash\u2026", k: "openTrash" }, { t: "Get rid of this icon\u2026", k: "settings"}];
                         if (!it) return [{ t: "New Folder", k: "newfolder" }, { t: "Add Folder to Desktop\u2026", k: "link" },
                                          { t: "sep" }, { t: "Desktop Settings\u2026", k: "settings" }, { t: "Change Wallpaper\u2026", k: "wallpaper" }];
-                        var m = [{ t: "Open", k: "open" }];
-                        if (a.selectionCount <= 1) { m.push({ t: "Quick Preview", k: "ql" }); m.push({ t: "Rename\u2026", k: "rename" }); }
-                        if (hasDir) { m.push({ t: "sep" }); m.push({ t: "colors" }); m.push({ t: "Folder Icon\u2026", k: "glyph" }); }
-                        m.push({ t: "sep" });
-                        if (a.selectionCount <= 1) m.push({ t: "Copy Path", k: "copy" });
-                        m.push({ t: "Move to Trash", k: "trash", danger: true });
-                        m.push({ t: "sep" }); m.push({ t: "New Folder", k: "newfolder" });
-                        return m;
+                        var name = it.isApp ? it.name.replace(/\.desktop$/i, "") : it.name;
+                        return [
+                            { t: "Open", k: "open" }, { t: "sep" },
+                            { t: "Move to Trash", k: "trash", danger: true }, { t: "sep" },
+                            { t: "Get Info", k: "info" }, { t: "Rename", k: "rename" },
+                            { t: 'Compress "' + name + '"', k: "compress" }, { t: "Duplicate", k: "duplicate" },
+                            { t: "Make Alias", k: "alias" }, { t: "Quick Look", k: "ql" }, { t: "sep" },
+                            { t: "Copy", k: "copy" }, { t: "Share\u2026", k: "share" }, { t: "sep" },
+                            { t: "tags" }, { t: "Tags\u2026", k: "sub:tags" }, { t: "sep" },
+                            { t: "Import from AirDrop   \u203a", k: "sub:airdrop" },
+                            { t: "Quick Actions   \u203a", k: "sub:quick" },
+                            { t: "Copy To   \u203a", k: "sub:copyto" }, { t: "Move To   \u203a", k: "sub:moveto" },
+                            { t: "Common   \u203a", k: "sub:common" }, { t: "Launch With   \u203a", k: "sub:launch" },
+                            { t: "Screen Capture   \u203a", k: "sub:capture" }, { t: "sep" },
+                            { t: "Services   \u203a", k: "sub:services" }
+                        ];
+                    }
+                    function buildSubmenu(id) {
+                        if (id === "airdrop") return [{ t: "\u2039 Back", k: "back" },
+                            { t: "Open AirDrop", k: "airdropOpen" }, { t: "Share Selected Items", k: "airdrop" }];
+                        if (id === "quick") return [{ t: "\u2039 Back", k: "back" },
+                            { t: "Rotate Left", k: "qa:rotateLeft" }, { t: "Rotate Right", k: "qa:rotateRight" },
+                            { t: "Create PDF", k: "qa:createPdf" }, { t: "Convert to PNG", k: "qa:toPng" },
+                            { t: "Convert to JPEG", k: "qa:toJpg" }
+                        ];
+                        if (id === "tags") {
+                            var tagRows = [{ t: "\u2039 Back", k: "back" }];
+                            for (var ti = 0; ti < dctx.app.finderTags.length; ti++) tagRows.push({ t: dctx.app.finderTags[ti].name, k: "tag:" + dctx.app.finderTags[ti].name });
+                            tagRows.push({ t: "Clear Tags", k: "clearTags" });
+                            return tagRows;
+                        }
+                        if (id === "copyto" || id === "moveto") {
+                            var folders = ["Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos"];
+                            var rows = [{ t: "\u2039 Back", k: "back" }];
+                            for (var i = 0; i < folders.length; i++) rows.push({ t: folders[i], k: id + ":" + folders[i] });
+                            rows.push({ t: "Home", k: id + ":home" });
+                            return rows;
+                        }
+                        if (id === "common" || id === "services") return [
+                            { t: "\u2039 Back", k: "back" },
+                            { t: "Copy Path", k: "copyPath" }, { t: "Open in Terminal", k: "terminal" },
+                            { t: "Calculate Size", k: "size" }
+                        ];
+                        if (id === "launch") {
+                            var apps = DesktopEntries.applications.values, launchRows = [{ t: "\u2039 Back", k: "back" }], launchApps = [];
+                            for (var ai = 0; ai < apps.length; ai++) if (!apps[ai].noDisplay && apps[ai].id) launchApps.push(apps[ai]);
+                            launchApps.sort(function (a, b) { return a.name.localeCompare(b.name); });
+                            for (var li = 0; li < launchApps.length && li < 12; li++) launchRows.push({ t: launchApps[li].name, k: "launchWith:" + launchApps[li].id });
+                            return launchRows;
+                        }
+                        if (id === "capture") return [
+                            { t: "\u2039 Back", k: "back" },
+                            { t: "Screenshot Selection\u2026", k: "shot:region" }, { t: "Screenshot Screen", k: "shot:screen" }
+                        ];
+                        return [];
                     }
                     function show(it, mx, my) {
                         menuModel = buildModel(it);
+                        menuStack = [menuModel];
                         item = it;
                         clickX = mx; clickY = my;
                         Qt.callLater(function () { dctx.positionAt(); });
                     }
                     function run(k) {
                         var a = dctx.app, it = dctx.item, sel = a.selectedItems();
+                        if (k.indexOf("sub:") === 0) {
+                            var next = buildSubmenu(k.substring(4)), stack = menuStack.slice();
+                            stack.push(next); menuStack = stack; menuModel = next;
+                            return;
+                        }
+                        if (k === "back") {
+                            var previous = menuStack.slice(); previous.pop(); menuStack = previous;
+                            menuModel = previous.length ? previous[previous.length - 1] : buildModel(it);
+                            return;
+                        }
                         dctx.item = undefined;
                         if (k.indexOf("desktop:") === 0) a.runDoubleClickAction(k.substring(8));
                         else if (k === "openTrash" && it) a.openItem(it);
                         else if (k === "open" && it) { for (var i = 0; i < sel.length; i++) a.openItem(sel[i]); }
                         else if (k === "ql" && it) { if (it.kind === "Image") picSheet.begin(it); else previewSheet.begin(it); }
+                        else if (k === "info" && it) previewSheet.begin(it, true);
                         else if (k === "rename" && it) renameSheet.begin(it);
                         else if (k === "link") linkSheet.begin();
                         else if (k === "settings" && a.dock) a.dock.openPrefs("dock");
                         else if (k === "widgets" && a.dock) a.dock.openPrefs("widgets");
                         else if (k === "glyph") glyphSheet.begin(sel.filter(function (s2) { return s2.isDir; }).map(function (s2) { return s2.path; }));
-                        else if (k.indexOf("color:") === 0) {
-                            var dirs = sel.filter(function (s2) { return s2.isDir; }).map(function (s2) { return s2.path; });
-                            a.setFolderColor(dirs, k.substring(6));
+                        else if (k.indexOf("tag:") === 0) {
+                            var tagName = k.substring(4), tag = a.finderTags.filter(function (t) { return t.name === tagName; })[0];
+                            a.finderSend({ op: "setTag", paths: sel.map(function (s2) { return s2.path; }), tag: tagName, toggle: true });
+                            if (tag) {
+                                var tagPaths = sel.filter(function (s2) { return s2.isDir; }).map(function (s2) { return s2.path; });
+                                a.setFolderColor(tagPaths, tag.folderColor);
+                                a.finderSend({ op: "setFolderColor", paths: tagPaths, color: tag.folderColor });
+                            }
                         }
-                        else if (k === "copy" && it) Quickshell.execDetached(["sh", "-c", "printf '%s' \"$1\" | wl-copy", "sh", it.path]);
+                        else if (k === "clearTags") {
+                            a.finderSend({ op: "setTag", paths: sel.map(function (s2) { return s2.path; }), tag: "", toggle: false });
+                            var clearDirs = sel.filter(function (s2) { return s2.isDir; }).map(function (s2) { return s2.path; });
+                            a.setFolderColor(clearDirs, "none");
+                            a.finderSend({ op: "setFolderColor", paths: clearDirs, color: "" });
+                        }
+                        else if (k === "compress") { a.finderSend({ op: "compress", paths: sel.map(function (s2) { return s2.path; }), format: "zip" }); rescan.restart(); }
+                        else if (k === "duplicate") { a.finderSend({ op: "duplicate", paths: sel.map(function (s2) { return s2.path; }) }); rescan.restart(); }
+                        else if (k === "alias") { a.finderSend({ op: "makeAlias", paths: sel.map(function (s2) { return s2.path; }) }); rescan.restart(); }
+                        else if (k === "copy") a.finderSend({ op: "clipboardSet", paths: sel.map(function (s2) { return s2.path; }), mode: "copy" });
+                        else if (k === "share" && a.hub && a.hub.airdrop && a.hub.airdrop.stagePaths) a.hub.airdrop.stagePaths(sel.map(function (s2) { return s2.path; }));
                         else if (k === "trash" && it) a.trashMany(sel.filter(function (s) { return !s.isTrash; }).map(function (s) { return s.path; }));
                         else if (k === "newfolder") a.newFolder();
                         else if (k === "wallpaper" && a.dock) a.dock.openPrefs("wallpaper");
+                        else if (k === "airdrop" && a.hub && a.hub.airdrop && a.hub.airdrop.stagePaths) a.hub.airdrop.stagePaths(sel.map(function (s2) { return s2.path; }));
+                        else if (k === "airdropOpen" && a.hub && a.hub.airdrop && a.hub.airdrop.open) a.hub.airdrop.open();
+                        else if (k.indexOf("launchWith:") === 0) {
+                            var appId = k.substring(11).replace(/\.desktop$/i, ""), launchItem = sel.length === 1 ? sel[0] : null;
+                            if (launchItem) Quickshell.execDetached(["gtk-launch", appId, "file://" + encodeURI(launchItem.path)]);
+                        }
+                        else if (k.indexOf("qa:") === 0) { a.finderSend({ op: "quickAction", action: k.substring(3), paths: sel.map(function (s2) { return s2.path; }) }); rescan.restart(); }
+                        else if (k.indexOf("copyto:") === 0 || k.indexOf("moveto:") === 0) {
+                            var mode = k.indexOf("copyto:") === 0 ? "copy" : "move", destName = k.substring(mode === "copy" ? 7 : 7);
+                            var dest = destName === "home" ? a.home : a.home + "/" + destName;
+                            a.finderSend({ op: "paste", mode: mode, sources: sel.map(function (s2) { return s2.path; }), dest: dest });
+                            rescan.restart();
+                        }
+                        else if (k === "copyPath") Quickshell.execDetached(["sh", "-c", "printf '%s' \"$1\" | wl-copy", "sh", sel.map(function (s2) { return s2.path; }).join("\n")]);
+                        else if (k === "terminal" && it) Quickshell.execDetached(["sh", "-c", "cd \"$1\" && (kitty || ghostty || alacritty || foot)", "sh", it.isDir ? it.path : a.dir]);
+                        else if (k === "size") { a.finderSend({ op: "quickAction", action: "folderSize", paths: sel.map(function (s2) { return s2.path; }) }); }
+                        else if (k.indexOf("shot:") === 0 && a.bar && a.bar.shot) a.bar.shot(k.substring(5) === "region" ? "sel" : "");
                     }
                     Column {
                         id: col
@@ -1117,7 +1242,7 @@ Scope {
                                 id: mrow
                                 required property var modelData
                                 readonly property bool sep: modelData.t === "sep"
-                                readonly property bool colors: modelData.t === "colors"
+                                readonly property bool colors: modelData.t === "tags"
                                 width: parent.width
                                 height: sep ? Math.round(11 * dctx.k) : (colors ? Math.round(30 * dctx.k) : Math.round(22 * dctx.k))
                                 Rectangle {
@@ -1137,36 +1262,32 @@ Scope {
                                     anchors.centerIn: parent
                                     spacing: Math.round(6 * dctx.k)
                                     Repeater {
-                                        model: dctx.app.folderSwatches
+                                        model: dctx.app.finderTags
                                         delegate: Item {
                                             id: sw
                                             required property var modelData
                                             width: Math.round(16 * dctx.k); height: width
                                             Rectangle {
                                                 anchors.fill: parent; radius: width / 2
-                                                color: sw.modelData.name === "none" ? "transparent" : sw.modelData.color
-                                                border.width: sw.modelData.name === "none" ? 1.5 : 1
-                                                border.color: sw.modelData.name === "none" ? (dctx.dark ? Qt.rgba(1, 1, 1, 0.55) : Qt.rgba(0, 0, 0, 0.4)) : Qt.rgba(0, 0, 0, 0.22)
+                                                color: sw.modelData.color
+                                                border.width: 1
+                                                border.color: Qt.rgba(0, 0, 0, 0.22)
                                                 scale: swMa.containsMouse ? 1.18 : 1
                                                 Behavior on scale { NumberAnimation { duration: 90 } }
-                                                Rectangle {   // the "no colour" dot is a ring with a slash
-                                                    visible: sw.modelData.name === "none"
-                                                    anchors.centerIn: parent
-                                                    width: parent.width * 0.9; height: 1.5; rotation: -45
-                                                    color: dctx.dark ? Qt.rgba(1, 1, 1, 0.55) : Qt.rgba(0, 0, 0, 0.4)
-                                                }
                                             }
-                                            MouseArea { id: swMa; anchors.fill: parent; hoverEnabled: true; onClicked: dctx.run("color:" + sw.modelData.name) }
+                                            MouseArea { id: swMa; anchors.fill: parent; hoverEnabled: true; onClicked: dctx.run("tag:" + sw.modelData.name) }
                                         }
                                     }
                                 }
                                 Text {
                                     visible: !mrow.sep && !mrow.colors
-                                    x: 11 * dctx.k; anchors.verticalCenter: parent.verticalCenter
+                                    x: 11 * dctx.k; width: parent.width - 30 * dctx.k
+                                    anchors.verticalCenter: parent.verticalCenter
                                     text: I18n.tr(mrow.modelData.t)
                                     color: mMa.containsMouse ? "white"
                                            : (mrow.modelData.danger ? "#FF453A" : (dctx.dark ? Qt.rgba(1, 1, 1, 0.92) : Qt.rgba(0, 0, 0, 0.86)))
                                     font.family: dctx.app.fam; font.pixelSize: Math.max(9, Math.round(13 * dctx.k))
+                                    elide: Text.ElideRight
                                 }
                                 MouseArea {
                                     id: mMa
@@ -1175,6 +1296,131 @@ Scope {
                                     enabled: !mrow.sep && !mrow.colors
                                     onClicked: dctx.run(mrow.modelData.k)
                                 }
+                            }
+                        }
+                    }
+                }
+                Rectangle {
+                    visible: root.pasteConflict !== null
+                    z: 100
+                    anchors.centerIn: parent
+                    width: Math.min(390, parent.width - 36)
+                    height: conflictCol.implicitHeight + 28
+                    radius: 12
+                    color: root.darkMode ? "#29292D" : "#FFFFFF"
+                    border.width: 1; border.color: root.darkMode ? Qt.rgba(1, 1, 1, 0.18) : Qt.rgba(0, 0, 0, 0.16)
+                    Column {
+                        id: conflictCol
+                        anchors.fill: parent; anchors.margins: 14; spacing: 8
+                        Text {
+                            width: parent.width
+                            text: root.pasteConflict ? (root.pasteConflict.mode === "move" ? "Move conflict" : "Copy conflict") + " · " + (root.pasteConflict.destinationInfo.name || "") : ""
+                            color: root.darkMode ? "white" : "#1D1D1F"; font.family: root.fam; font.pixelSize: 14; font.weight: Font.DemiBold
+                            elide: Text.ElideMiddle
+                        }
+                        Row {
+                            width: parent.width; spacing: 8
+                            Repeater {
+                                model: [
+                                    { title: "Incoming", data: root.pasteConflict ? root.pasteConflict.sourceInfo : ({}) },
+                                    { title: "Existing", data: root.pasteConflict ? root.pasteConflict.destinationInfo : ({}) }
+                                ]
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    width: (conflictCol.width - 8) / 2; height: 66; radius: 7
+                                    color: root.darkMode ? Qt.rgba(1, 1, 1, 0.08) : Qt.rgba(0, 0, 0, 0.05)
+                                    Column {
+                                        anchors.fill: parent; anchors.margins: 7; spacing: 3
+                                        Text { text: modelData.title; color: root.darkMode ? Qt.rgba(1, 1, 1, 0.55) : Qt.rgba(0, 0, 0, 0.5); font.family: root.fam; font.pixelSize: 9 }
+                                        Text { width: parent.width; text: modelData.data.name || ""; color: root.darkMode ? "white" : "#1D1D1F"; font.family: root.fam; font.pixelSize: 10; elide: Text.ElideMiddle }
+                                        Text {
+                                            text: (modelData.data.isDir ? "Folder" : "File") + " · " + root.humanSize(Number(modelData.data.size || 0))
+                                            color: root.darkMode ? Qt.rgba(1, 1, 1, 0.6) : Qt.rgba(0, 0, 0, 0.55); font.family: root.fam; font.pixelSize: 9
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Rectangle {
+                            visible: root.pasteConflict && root.pasteConflict.differences && root.pasteConflict.differences.kind === "text"
+                            width: parent.width; height: Math.min(90, diffBlock.implicitHeight + 12); radius: 6
+                            color: root.darkMode ? Qt.rgba(0, 0, 0, 0.22) : Qt.rgba(0, 0, 0, 0.04)
+                            Text {
+                                id: diffBlock
+                                anchors.fill: parent; anchors.margins: 6
+                                text: root.pasteConflict && root.pasteConflict.differences ? root.pasteConflict.differences.lines.join("\n") : ""
+                                color: root.darkMode ? "white" : "#1D1D1F"; font.family: "monospace"; font.pixelSize: 8
+                                wrapMode: Text.Wrap; maximumLineCount: 8; elide: Text.ElideRight
+                            }
+                        }
+                        Text {
+                            visible: root.pasteConflict && root.pasteConflict.differences && root.pasteConflict.differences.kind === "folder"
+                            width: parent.width
+                            text: {
+                                var d = root.pasteConflict ? root.pasteConflict.differences : null;
+                                return d ? ("Folder differences: " + d.onlyIncoming.length + " incoming-only, " + d.onlyExisting.length + " existing-only, " + d.inBoth.length + " name conflicts") : "";
+                            }
+                            color: root.darkMode ? Qt.rgba(1, 1, 1, 0.65) : Qt.rgba(0, 0, 0, 0.6); font.family: root.fam; font.pixelSize: 9; wrapMode: Text.Wrap
+                        }
+                        ComboBox {
+                            id: desktopConflictChoice
+                            width: parent.width; height: 30
+                            model: root.pasteConflict && root.pasteConflict.mergeAllowed
+                                ? [{ id: "replace", label: "Replace existing item" }, { id: "merge", label: "Merge folders" }, { id: "keepBoth", label: "Keep both with a new name" }, { id: "skip", label: "Skip this item" }]
+                                : [{ id: "replace", label: "Replace existing item" }, { id: "keepBoth", label: "Keep both with a new name" }, { id: "skip", label: "Skip this item" }]
+                            textRole: "label"
+                            currentIndex: {
+                                for (var i = 0; i < model.length; i++) if (model[i].id === root.pasteResolution) return i;
+                                return 0;
+                            }
+                            onActivated: index => {
+                                root.pasteResolution = model[index].id;
+                                if (root.pasteResolution === "keepBoth" && !root.pasteNewName && root.pasteConflict)
+                                    root.pasteNewName = root.pasteConflict.sourceInfo.name;
+                            }
+                            contentItem: Text {
+                                leftPadding: 8; rightPadding: 26
+                                text: desktopConflictChoice.displayText
+                                color: root.darkMode ? "white" : "#1D1D1F"; font.family: root.fam; font.pixelSize: 10; verticalAlignment: Text.AlignVCenter
+                                elide: Text.ElideRight
+                            }
+                            background: Rectangle {
+                                radius: 6
+                                color: root.darkMode ? Qt.rgba(1, 1, 1, 0.1) : Qt.rgba(0, 0, 0, 0.06)
+                                border.width: 1; border.color: root.darkMode ? Qt.rgba(1, 1, 1, 0.18) : Qt.rgba(0, 0, 0, 0.15)
+                            }
+                        }
+                        Rectangle {
+                            visible: root.pasteResolution === "keepBoth"
+                            width: parent.width; height: 30; radius: 6
+                            color: root.darkMode ? Qt.rgba(1, 1, 1, 0.08) : "white"
+                            border.width: 1; border.color: root.darkMode ? Qt.rgba(1, 1, 1, 0.2) : Qt.rgba(0, 0, 0, 0.18)
+                            TextInput {
+                                anchors.fill: parent; anchors.leftMargin: 8; anchors.rightMargin: 8
+                                verticalAlignment: TextInput.AlignVCenter
+                                text: root.pasteNewName; onTextChanged: root.pasteNewName = text
+                                color: root.darkMode ? "white" : "#1D1D1F"; font.family: root.fam; font.pixelSize: 11; clip: true
+                            }
+                        }
+                        Row {
+                            width: parent.width; spacing: 6
+                            Rectangle {
+                                width: 18; height: 18; radius: 4; anchors.verticalCenter: parent.verticalCenter
+                                color: root.pasteApplyAll ? root.accent : "transparent"
+                                border.width: 1; border.color: root.darkMode ? Qt.rgba(1, 1, 1, 0.55) : Qt.rgba(0, 0, 0, 0.45)
+                                Text { anchors.centerIn: parent; text: root.pasteApplyAll ? "✓" : ""; color: "white"; font.pixelSize: 12 }
+                                MouseArea { anchors.fill: parent; onClicked: root.pasteApplyAll = !root.pasteApplyAll }
+                            }
+                            Text {
+                                text: "Apply this choice to all conflicts"; anchors.verticalCenter: parent.verticalCenter
+                                color: root.darkMode ? "white" : "#1D1D1F"; font.family: root.fam; font.pixelSize: 10
+                                MouseArea { anchors.fill: parent; onClicked: root.pasteApplyAll = !root.pasteApplyAll }
+                            }
+                            Item { width: Math.max(0, parent.width - 205); height: 1 }
+                            Rectangle {
+                                width: 80; height: 28; radius: 6; color: root.accent
+                                Text { anchors.centerIn: parent; text: "Continue"; color: "white"; font.family: root.fam; font.pixelSize: 10; font.weight: Font.DemiBold }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.resolvePasteConflict() }
                             }
                         }
                     }
@@ -1251,7 +1497,8 @@ Scope {
                     id: previewSheet
                     z: 60
                     property var item: null
-                    title: I18n.tr("Quick Preview")
+                    property bool infoMode: false
+                    title: infoMode ? I18n.tr("Get Info") : I18n.tr("Quick Preview")
                     backdrop: desktopGlassBackdrop
                     dark: root.darkMode
                     fam: root.fam
@@ -1264,8 +1511,9 @@ Scope {
                     property bool pending: false
                     contentH: 96 + lockedRows * 20 + 18
                     onCloseRequested: open = false
-                    function begin(it) {
+                    function begin(it, showInfo) {
                         item = it;
+                        infoMode = showInfo === true;
                         pending = true;
                         pvWait.restart();
                         root.loadInfo(it);           // root.info is reset here; openNow() runs from onInfoChanged once it is filled
