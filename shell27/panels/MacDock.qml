@@ -6769,6 +6769,7 @@ Scope {
         if (!icon) return Quickshell.iconPath("application-x-executable");
         if (icon === "reminders-app" || icon === "shell27-reminders") return "file://" + remindersIconPath;
         if (icon === "shell27-airdrop") return "file://" + airdropIconPath;
+        if (icon.indexOf("file://") === 0) return icon;
         if (icon.charAt(0) === "/") return "file://" + icon;
         return Quickshell.iconPath(icon, "application-x-executable");
     }
@@ -6889,9 +6890,26 @@ Scope {
         return true;
     }
 
+    function launchDesktopFile(path) {
+        var name = path.substring(path.lastIndexOf("/") + 1).replace(/\.desktop$/i, "");
+        var launchScript = "if command -v dex >/dev/null 2>&1; then dex \"$1\" && exit 0; fi; "
+            + "if command -v gtk-launch >/dev/null 2>&1; then gtk-launch \"$2\" 2>/dev/null && exit 0; fi; "
+            + "exec_line=$(awk -F= '$0 == \"[Desktop Entry]\" { active=1; next } active && /^\\[/ { exit } active && $1 == \"Exec\" { sub(/^[^=]*=/, \"\"); print; exit }' \"$1\"); "
+            + "terminal=$(awk -F= '$0 == \"[Desktop Entry]\" { active=1; next } active && /^\\[/ { exit } active && $1 == \"Terminal\" { print tolower($2); exit }' \"$1\"); "
+            + "exec_line=$(printf '%s\\n' \"$exec_line\" | sed -E 's/%[fFuUdDnNickvm]//g; s/%%/%/g'); "
+            + "[ -n \"$exec_line\" ] || exec xdg-open \"$1\"; "
+            + "if [ \"$terminal\" = true ]; then for t in x-terminal-emulator kitty foot alacritty wezterm konsole xfce4-terminal xterm; do c=$(command -v \"$t\" 2>/dev/null) || continue; \"$c\" -e sh -c \"$exec_line\" && exit 0; done; fi; "
+            + "exec sh -c \"$exec_line\"";
+        Quickshell.execDetached(["sh", "-c", launchScript, "sh", path, name]);
+    }
+
     function activate(item, forceNew) {
         if (item.kind === "win") { if (item.tl && !genieDock(item.tl, [item.tl])) item.tl.activate(); return; }
-        if (item.path) { Quickshell.execDetached(["xdg-open", item.path]); return; }
+        if (item.path) {
+            if (!item.isDir && /\.desktop$/i.test(item.path)) launchDesktopFile(item.path);
+            else Quickshell.execDetached(["xdg-open", item.path]);
+            return;
+        }
         if (item.special === "apps") { if (bar) bar.spotOpen("apps"); return; }
         if (item.special === "settings") { root.openPrefs(); return; }
         if (item.special === "trash") {
@@ -7093,6 +7111,50 @@ Scope {
         return m;
     }
 
+    property var desktopPathMeta: ({})
+    property var desktopMetaQueue: []
+    function requestDesktopMeta(path) {
+        if (desktopPathMeta[path] !== undefined) return;
+        for (var i = 0; i < desktopMetaQueue.length; i++) if (desktopMetaQueue[i] === path) return;
+        desktopMetaQueue.push(path);
+        if (!desktopMetaProc.running && !desktopMetaTimer.running) desktopMetaTimer.restart();
+    }
+    Timer {
+        id: desktopMetaTimer
+        interval: 20
+        onTriggered: {
+            if (root.desktopMetaQueue.length === 0 || desktopMetaProc.running) return;
+            var p = root.desktopMetaQueue.shift();
+            desktopMetaProc.pending = p;
+            desktopMetaProc.command = ["awk", "-F=",
+                "$0 == \"[Desktop Entry]\" { active=1; next } "
+                + "active && /^\\[/ { exit } "
+                + "active && $1 == \"Name\" && name == \"\" { sub(/^[^=]*=/, \"\"); gsub(/\\r$/, \"\"); name=$0 } "
+                + "active && $1 == \"Icon\" && icon == \"\" { sub(/^[^=]*=/, \"\"); gsub(/\\r$/, \"\"); icon=$0 } "
+                + "END { printf \"%s\\n%s\\n\", name, icon }",
+                p];
+            desktopMetaProc.running = true;
+        }
+    }
+    Process {
+        id: desktopMetaProc
+        property string pending: ""
+        stdout: StdioCollector {
+            onStreamFinished: {
+                var lines = text.split("\n");
+                var dName = (lines[0] || "").trim();
+                var dIcon = (lines[1] || "").trim();
+                if (dIcon.indexOf("~/") === 0) dIcon = Quickshell.env("HOME") + dIcon.substring(1);
+                var next = {};
+                for (var k in root.desktopPathMeta) next[k] = root.desktopPathMeta[k];
+                next[desktopMetaProc.pending] = { name: dName, icon: dIcon };
+                root.desktopPathMeta = next;
+                root.rebuild();
+                if (root.desktopMetaQueue.length > 0) desktopMetaTimer.restart();
+            }
+        }
+    }
+
     function rebuild() {
         var tls = ToplevelManager.toplevels.values;
         var running = {};
@@ -7123,8 +7185,16 @@ Scope {
                 if (pinnedPath.charAt(0) !== "/") continue;
                 var pinKey = pinValue;
                 var pinnedName = pinnedPath.substring(pinnedPath.lastIndexOf("/") + 1) || pinnedPath;
-                var pinnedIcon = !isDirPin && /\.(png|jpe?g|webp|gif|bmp|avif|svg)$/i.test(pinnedPath)
-                    ? pinnedPath : Quickshell.iconPath(isDirPin ? "folder" : "text-x-generic", true);
+                var pinnedIcon;
+                if (!isDirPin && /\.desktop$/i.test(pinnedPath)) {
+                    var dMeta = desktopPathMeta[pinnedPath];
+                    if (dMeta === undefined) requestDesktopMeta(pinnedPath);
+                    pinnedName = (dMeta && dMeta.name) ? dMeta.name : pinnedName.replace(/\.desktop$/i, "");
+                    pinnedIcon = (dMeta && dMeta.icon) ? dMeta.icon : "application-x-executable";
+                } else {
+                    pinnedIcon = !isDirPin && /\.(png|jpe?g|webp|gif|bmp|avif|svg)$/i.test(pinnedPath)
+                        ? pinnedPath : Quickshell.iconPath(isDirPin ? "folder" : "text-x-generic", true);
+                }
                 if (seen[pinKey]) continue;
                 seen[pinKey] = true;
                 list.push({ kind: "app", key: pinKey, path: pinnedPath, pathKey: pinKey, isDir: isDirPin,
