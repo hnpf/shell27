@@ -6891,6 +6891,7 @@ Scope {
 
     function activate(item, forceNew) {
         if (item.kind === "win") { if (item.tl && !genieDock(item.tl, [item.tl])) item.tl.activate(); return; }
+        if (item.path) { Quickshell.execDetached(["xdg-open", item.path]); return; }
         if (item.special === "apps") { if (bar) bar.spotOpen("apps"); return; }
         if (item.special === "settings") { root.openPrefs(); return; }
         if (item.special === "trash") {
@@ -6934,15 +6935,52 @@ Scope {
     function togglePin(item) {
         var out = [], found = false;
         for (var i = 0; i < pinned.length; i++) {
-            var id = String(pinned[i]).replace(/\.desktop$/, "");
-            if ((item.special === "settings" && id === settingsPinId) || id.toLowerCase() === item.key) { found = true; continue; }
+            var raw = String(pinned[i]);
+            var id = raw.replace(/\.desktop$/, "");
+            if ((item.pathKey && raw === item.pathKey)
+                    || (item.special === "settings" && id === settingsPinId)
+                    || (!item.pathKey && id.toLowerCase() === item.key)) { found = true; continue; }
             out.push(pinned[i]);
         }
         if (!found && item.special === "settings") out.push(settingsPinId);
+        else if (!found && item.pathKey) out.push(item.pathKey);
         else if (!found && item.entry) out.push(item.entry.id);
         pinned = out;
         store.setText(JSON.stringify(out, null, 2));
         rebuild();
+    }
+
+    function pathPinKey(path, isDir) { return (isDir ? "dir:" : "path:") + String(path); }
+
+    function isPathPinned(path, isDir) {
+        var target = pathPinKey(path, isDir);
+        return pinned.some(function (value) { return String(value) === target; });
+    }
+
+    function isDesktopItemPinned(path, isDir, desktopFileName) {
+        if (desktopFileName) {
+            var entry = lookup(String(desktopFileName).replace(/\.desktop$/i, ""));
+            if (entry) return pinned.some(function (value) {
+                var id = String(value);
+                return id.indexOf("dir:") !== 0 && id.indexOf("path:") !== 0
+                    && id.replace(/\.desktop$/, "").toLowerCase() === entry.id.toLowerCase();
+            });
+        }
+        return isPathPinned(path, isDir);
+    }
+
+    function toggleDesktopItemPin(path, isDir, desktopFileName) {
+        if (desktopFileName) {
+            var entry = lookup(String(desktopFileName).replace(/\.desktop$/i, ""));
+            if (entry) { togglePin({ key: entry.id.toLowerCase(), entry: entry }); return; }
+        }
+        togglePathPin(path, isDir);
+    }
+
+    function togglePathPin(path, isDir) {
+        var target = String(path);
+        var key = pathPinKey(target, isDir);
+        togglePin({ key: key, path: target, isDir: isDir === true, pathKey: key });
     }
 
     function reorderPinned(from, to) {
@@ -6965,8 +7003,12 @@ Scope {
 
         var out = [], have = {};
         for (var v = 0; v < vis.length; v++) {
-            out.push(vis[v].special === "apps" ? "__apps" : (vis[v].special === "settings" ? settingsPinId : vis[v].entry.id));
-            have[vis[v].special === "settings" ? settingsPinId : vis[v].key] = true;
+            var pinValue = vis[v].special === "apps" ? "__apps"
+                : (vis[v].special === "settings" ? settingsPinId
+                : (vis[v].pathKey || (vis[v].entry ? vis[v].entry.id : "")));
+            if (!pinValue) continue;
+            out.push(pinValue);
+            have[String(pinValue).toLowerCase()] = true;
         }
         for (var p = 0; p < pinned.length; p++) {
             var id = String(pinned[p]).replace(/\.desktop$/, "");
@@ -7005,6 +7047,11 @@ Scope {
             m.push({ kind: "item", label: item.pinned ? I18n.tr("Remove from Dock") : I18n.tr("Keep in Dock"),
                      run: function () { togglePin(item); } });
             m.push({ kind: "item", label: I18n.tr("Open"), run: function () { activate(item, false); } });
+            return m;
+        }
+        if (item.path) {
+            m.push({ kind: "item", label: I18n.tr("Remove from Dock"), run: function () { togglePathPin(item.path, item.isDir); } });
+            m.push({ kind: "item", label: I18n.tr("Open"), run: function () { activate(item, true); } });
             return m;
         }
         if (item.special === "trash") {
@@ -7069,7 +7116,22 @@ Scope {
                          entry: null, running: false, pinned: false, special: "apps" };
         var appsPlaced = false;
         for (var p = 0; p < pinned.length; p++) {
-            if (String(pinned[p]) === "__apps") {
+            var pinValue = String(pinned[p]);
+            if (pinValue.indexOf("dir:") === 0 || pinValue.indexOf("path:") === 0) {
+                var isDirPin = pinValue.indexOf("dir:") === 0;
+                var pinnedPath = pinValue.substring(isDirPin ? 4 : 5);
+                if (pinnedPath.charAt(0) !== "/") continue;
+                var pinKey = pinValue;
+                var pinnedName = pinnedPath.substring(pinnedPath.lastIndexOf("/") + 1) || pinnedPath;
+                var pinnedIcon = !isDirPin && /\.(png|jpe?g|webp|gif|bmp|avif|svg)$/i.test(pinnedPath)
+                    ? pinnedPath : Quickshell.iconPath(isDirPin ? "folder" : "text-x-generic", true);
+                if (seen[pinKey]) continue;
+                seen[pinKey] = true;
+                list.push({ kind: "app", key: pinKey, path: pinnedPath, pathKey: pinKey, isDir: isDirPin,
+                    name: pinnedName, icon: pinnedIcon, entry: null, running: false, pinned: true });
+                continue;
+            }
+            if (pinValue === "__apps") {
                 if (!appsPlaced) { appsItem.pinned = true; list.push(appsItem); appsPlaced = true; }
                 continue;
             }

@@ -1107,8 +1107,11 @@ Scope {
                         if (!it) return [{ t: "New Folder", k: "newfolder" }, { t: "Add Folder to Desktop\u2026", k: "link" },
                                          { t: "sep" }, { t: "Desktop Settings\u2026", k: "settings" }, { t: "Change Wallpaper\u2026", k: "wallpaper" }];
                         var name = it.isApp ? it.name.replace(/\.desktop$/i, "") : it.name;
+                        var pinnedToDock = a.dock && a.dock.isDesktopItemPinned
+                            ? a.dock.isDesktopItemPinned(it.path, it.isDir, it.isApp ? it.name : "") : false;
                         return [
-                            { t: "Open", k: "open" }, { t: "sep" },
+                            { t: "Open", k: "open" },
+                            { t: pinnedToDock ? "Remove from Dock" : "Keep in Dock", k: "dockPin" }, { t: "sep" },
                             { t: "Move to Trash", k: "trash", danger: true }, { t: "sep" },
                             { t: "Get Info", k: "info" }, { t: "Rename", k: "rename" },
                             { t: 'Compress "' + name + '"', k: "compress" }, { t: "Duplicate", k: "duplicate" },
@@ -1185,6 +1188,8 @@ Scope {
                         if (k.indexOf("desktop:") === 0) a.runDoubleClickAction(k.substring(8));
                         else if (k === "openTrash" && it) a.openItem(it);
                         else if (k === "open" && it) { for (var i = 0; i < sel.length; i++) a.openItem(sel[i]); }
+                        else if (k === "dockPin" && it && a.dock && a.dock.toggleDesktopItemPin)
+                            a.dock.toggleDesktopItemPin(it.path, it.isDir, it.isApp ? it.name : "");
                         else if (k === "ql" && it) { if (it.kind === "Image") picSheet.begin(it); else previewSheet.begin(it); }
                         else if (k === "info" && it) previewSheet.begin(it, true);
                         else if (k === "rename" && it) renameSheet.begin(it);
