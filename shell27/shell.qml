@@ -198,10 +198,9 @@ ShellRoot {
         onCaptureHoldChanged: { if (captureHold) cutDelay.restart(); else { cutDelay.stop(); captureCut = false; } }
         Timer { id: cutDelay; interval: 500; onTriggered: sharedHub.captureCut = true }
         Timer { id: closingForget; interval: 3000; onTriggered: sharedHub.closingWins = ({}) }
-        // was 1.2 s: the glass froze for over a second after every window that opened or closed. Closing windows are now handled
-        // where the crash really was (SafeCapture keeps a capture alive until its in-flight frame is done), so the pause can be short.
+        // Keep the general churn debounce short; only closes hold captures through Hyprland's longer retiling transition.
         Timer { id: churnRelease; interval: 350; onTriggered: sharedHub.churn = false }
-        Timer { id: closePauseRelease; interval: 350; onTriggered: sharedHub.closePause = false }
+        Timer { id: closePauseRelease; interval: 1200; onTriggered: sharedHub.closePause = false }
 
         // ── closing on purpose: go quiet first, then close ──
         // When the person clicks Close / Quit, every live capture stops for ~150 ms BEFORE the close request is sent, so no frame is
