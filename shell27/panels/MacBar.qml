@@ -7191,6 +7191,25 @@ Scope {
     }
 }
 
+                        // Keep the collapsed tray control beside its icons in the row.
+                        Item {
+                            visible: root.showTray && root.trayCollapse && SystemTray.items.values.length > 0
+                            width: visible ? 24 : 0
+                            height: 28
+                            Glyph {
+                                anchors.centerIn: parent
+                                width: 16; height: 16
+                                kind: "chevrons"
+                                level: ui.trayExpanded ? 1 : 0
+                                Behavior on level { NumberAnimation { duration: root.reduceMotion ? 0 : 260; easing.type: Easing.OutCubic } }
+                                color: bpal.fg2
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                onClicked: ui.trayExpanded = !ui.trayExpanded
+                            }
+                        }
+
                         // AirDrop: left click opens nearby sharing; right click starts a fresh scan.
                         Item {
                             id: airDropBtn
@@ -7341,25 +7360,6 @@ Scope {
                                 id: lockIndicatorsMouse
                                 anchors.fill: parent
                                 hoverEnabled: true
-                            }
-                        }
-
-                        // arrow that opens and closes the collapsed tray
-                        Item {
-                            visible: root.showTray && root.trayCollapse && SystemTray.items.values.length > 0
-                            width: visible ? 24 : 0
-                            height: 28
-                            Glyph {
-                                anchors.centerIn: parent
-                                width: 16; height: 16
-                                kind: "chevrons"
-                                level: ui.trayExpanded ? 1 : 0
-                                Behavior on level { NumberAnimation { duration: root.reduceMotion ? 0 : 260; easing.type: Easing.OutCubic } }
-                                color: bpal.fg2
-                            }
-                            MouseArea {
-                                anchors.fill: parent
-                                onClicked: ui.trayExpanded = !ui.trayExpanded
                             }
                         }
 

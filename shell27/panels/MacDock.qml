@@ -490,6 +490,9 @@ Scope {
         }
     }
     property int iconSize: 52
+    property int pendingIconSize: 52
+    property int previewIconSize: 52
+    property bool sizeAdjusting: false
     property real magnification: 1.7     // peak icon scale
     property int spacing: 6
     property int hPad: 10
@@ -530,6 +533,14 @@ Scope {
     property bool magnificationEnabled: true
     property bool showLabels: true       // hover tooltips
     property bool showIndicators: true   // dots under running apps
+    property bool iconTile: true
+    property real iconRim: 1.0
+    property real iconEdge: 2.0
+    property real iconScale: 1.0
+    property string iconShape: "rounded"
+    property real iconCorner: 0.245
+    readonly property real iconPower: iconShape === "squircle" ? 5.0 : 2.0
+    readonly property vector4d iconRadii: Qt.vector4d(iconCorner, iconCorner, iconCorner, iconCorner)
     property bool showRunningApps: true   // icons for running apps that aren't pinned. might want it off for pinned-only Dock.
     onShowRunningAppsChanged: rebuild()
     property bool bounceOnLaunch: true
@@ -736,7 +747,11 @@ Scope {
                 anchors.fill: parent; anchors.margins: -5
                 enabled: parent.parent.canReset
                 cursorShape: Qt.PointingHandCursor
-                onClicked: parent.parent.moved(Number(parent.parent.resetValue))
+                onClicked: {
+                    var slider = parent.parent;
+                    slider.moved(Number(slider.resetValue));
+                    slider.released();
+                }
             }
         }
     }
@@ -1316,40 +1331,13 @@ Scope {
         readonly property int preferredHeight: Math.round(730 * root.uiS)
         // the UI scale changed while the window is open: Hyprland keeps the old floating size (and its blur / shadow region), so
         // tell it the new size again
-        // ── resize that only applies when you let go ──
-        // The edge handles no longer start the compositor's live resize: they remember where the drag began, and when the button is
-        // released the window is resized once, to the size the drag ended at (left / top edges also move the window so the opposite
-        // edge stays put).
-        property var rs: null
-        function rsBegin(edges, p) { rs = { e: edges, x: p.x, y: p.y, w: width, h: height }; }
-        function rsEnd(p) {
-            if (!rs) return;
-            var e = rs.e, dx = p.x - rs.x, dy = p.y - rs.y;
-            rs = null;
-            var minW = Math.round(560 * root.uiS), minH = Math.round(380 * root.uiS);
-            var nw = width, nh = height;
-            if (e & Qt.RightEdge)  nw = width + dx;
-            if (e & Qt.LeftEdge)   nw = width - dx;
-            if (e & Qt.BottomEdge) nh = height + dy;
-            if (e & Qt.TopEdge)    nh = height - dy;
-            nw = Math.max(minW, Math.round(nw)); nh = Math.max(minH, Math.round(nh));
-            console.log('[system-settings] resize on release:', width + 'x' + height, '->', nw + 'x' + nh);
-            if (nw === width && nh === height) return;
-            var sel = 'window = "title:^(' + title + ')$"';
-            // current position (left / top edges keep the opposite edge fixed by moving the window as well)
-            var ox = null, oy = null, cs = root.glassClients || [];
-            for (var i = 0; i < cs.length; i++) if (cs[i].title === title && cs[i].mapped) { ox = cs[i].at[0]; oy = cs[i].at[1]; break; }
-            Hyprland.dispatch('hl.dsp.window.resize({ x = ' + nw + ', y = ' + nh + ', "exact", ' + sel + ' })');
-            if (ox !== null && ((e & Qt.LeftEdge) || (e & Qt.TopEdge))) {
-                var nx = (e & Qt.LeftEdge) ? ox + (width - nw) : ox;
-                var ny = (e & Qt.TopEdge) ? oy + (height - nh) : oy;
-                Hyprland.dispatch('hl.dsp.window.move({ x = ' + nx + ', y = ' + ny + ', ' + sel + ' })');
-            }
-        }
-
         function applyScaledSize() {
             minimumWidth = Math.round(560 * root.uiS); minimumHeight = Math.round(380 * root.uiS);
             width = preferredWidth; height = preferredHeight;
+        }
+        function beginNativeResize(edges) {
+            floatTimer.stop();
+            prefsWindow.startSystemResize(edges);
         }
         Component.onCompleted: applyScaledSize()
         Connections {
@@ -1504,15 +1492,15 @@ Scope {
                 Rectangle { anchors.left: parent.left; width: 12; height: parent.height; color: parent.color }
             }
 
-            // Native Wayland resize handles for this frameless window.
-            MouseArea { x: 12; y: 0; width: parent.width - 24; height: 6; z: 1000; cursorShape: Qt.SizeVerCursor; onPressed: m => { prefsWindow.rsBegin(Qt.TopEdge, mapToItem(null, m.x, m.y)); }; preventStealing: true; onReleased: m => { prefsWindow.rsEnd(mapToItem(null, m.x, m.y)); }; }
-            MouseArea { x: 12; y: parent.height - 6; width: parent.width - 24; height: 6; z: 1000; cursorShape: Qt.SizeVerCursor; onPressed: m => { prefsWindow.rsBegin(Qt.BottomEdge, mapToItem(null, m.x, m.y)); }; preventStealing: true; onReleased: m => { prefsWindow.rsEnd(mapToItem(null, m.x, m.y)); }; }
-            MouseArea { x: 0; y: 12; width: 6; height: parent.height - 24; z: 1000; cursorShape: Qt.SizeHorCursor; onPressed: m => { prefsWindow.rsBegin(Qt.LeftEdge, mapToItem(null, m.x, m.y)); }; preventStealing: true; onReleased: m => { prefsWindow.rsEnd(mapToItem(null, m.x, m.y)); }; }
-            MouseArea { x: parent.width - 6; y: 12; width: 6; height: parent.height - 24; z: 1000; cursorShape: Qt.SizeHorCursor; onPressed: m => { prefsWindow.rsBegin(Qt.RightEdge, mapToItem(null, m.x, m.y)); }; preventStealing: true; onReleased: m => { prefsWindow.rsEnd(mapToItem(null, m.x, m.y)); }; }
-            MouseArea { x: 0; y: 0; width: 12; height: 12; z: 1001; cursorShape: Qt.SizeFDiagCursor; onPressed: m => { prefsWindow.rsBegin(Qt.TopEdge | Qt.LeftEdge, mapToItem(null, m.x, m.y)); }; preventStealing: true; onReleased: m => { prefsWindow.rsEnd(mapToItem(null, m.x, m.y)); }; }
-            MouseArea { x: parent.width - 12; y: 0; width: 12; height: 12; z: 1001; cursorShape: Qt.SizeBDiagCursor; onPressed: m => { prefsWindow.rsBegin(Qt.TopEdge | Qt.RightEdge, mapToItem(null, m.x, m.y)); }; preventStealing: true; onReleased: m => { prefsWindow.rsEnd(mapToItem(null, m.x, m.y)); }; }
-            MouseArea { x: 0; y: parent.height - 12; width: 12; height: 12; z: 1001; cursorShape: Qt.SizeBDiagCursor; onPressed: m => { prefsWindow.rsBegin(Qt.BottomEdge | Qt.LeftEdge, mapToItem(null, m.x, m.y)); }; preventStealing: true; onReleased: m => { prefsWindow.rsEnd(mapToItem(null, m.x, m.y)); }; }
-            MouseArea { x: parent.width - 12; y: parent.height - 12; width: 12; height: 12; z: 1001; cursorShape: Qt.SizeFDiagCursor; onPressed: m => { prefsWindow.rsBegin(Qt.BottomEdge | Qt.RightEdge, mapToItem(null, m.x, m.y)); }; preventStealing: true; onReleased: m => { prefsWindow.rsEnd(mapToItem(null, m.x, m.y)); }; }
+            // Native interactive Wayland resizing updates the window and its anchored contents continuously.
+            MouseArea { x: 12; y: 0; width: parent.width - 24; height: 6; z: 1000; cursorShape: Qt.SizeVerCursor; onPressed: prefsWindow.beginNativeResize(Qt.TopEdge) }
+            MouseArea { x: 12; y: parent.height - 6; width: parent.width - 24; height: 6; z: 1000; cursorShape: Qt.SizeVerCursor; onPressed: prefsWindow.beginNativeResize(Qt.BottomEdge) }
+            MouseArea { x: 0; y: 12; width: 6; height: parent.height - 24; z: 1000; cursorShape: Qt.SizeHorCursor; onPressed: prefsWindow.beginNativeResize(Qt.LeftEdge) }
+            MouseArea { x: parent.width - 6; y: 12; width: 6; height: parent.height - 24; z: 1000; cursorShape: Qt.SizeHorCursor; onPressed: prefsWindow.beginNativeResize(Qt.RightEdge) }
+            MouseArea { x: 0; y: 0; width: 12; height: 12; z: 1001; cursorShape: Qt.SizeFDiagCursor; onPressed: prefsWindow.beginNativeResize(Qt.TopEdge | Qt.LeftEdge) }
+            MouseArea { x: parent.width - 12; y: 0; width: 12; height: 12; z: 1001; cursorShape: Qt.SizeBDiagCursor; onPressed: prefsWindow.beginNativeResize(Qt.TopEdge | Qt.RightEdge) }
+            MouseArea { x: 0; y: parent.height - 12; width: 12; height: 12; z: 1001; cursorShape: Qt.SizeBDiagCursor; onPressed: prefsWindow.beginNativeResize(Qt.BottomEdge | Qt.LeftEdge) }
+            MouseArea { x: parent.width - 12; y: parent.height - 12; width: 12; height: 12; z: 1001; cursorShape: Qt.SizeFDiagCursor; onPressed: prefsWindow.beginNativeResize(Qt.BottomEdge | Qt.RightEdge) }
 
             // drag the window by its top strip
             Item {
@@ -3227,52 +3215,142 @@ Scope {
             id: paneDock
             Column {
                 spacing: 10
+                Component.onCompleted: {
+                    root.pendingIconSize = root.iconSize;
+                    root.previewIconSize = root.iconSize;
+                }
+                Connections {
+                    target: root
+                    function onIconSizeChanged() {
+                        if (!sizeSlider.pressed) {
+                            root.pendingIconSize = root.iconSize;
+                            root.previewIconSize = root.iconSize;
+                        }
+                    }
+                }
 
                 // live preview
                 Rectangle {
                     id: pv
                     width: parent.width
-                    height: 150
+                    height: Math.max(72, base * (root.magnificationEnabled ? root.magnification : 1)
+                        + 8 + root.margin * previewUnit + 7 * previewUnit)
                     radius: 10
                     clip: true
                     border.width: 1
                     border.color: pal.cardBorder
-                    gradient: Gradient {
-                        GradientStop { position: 0.0; color: "#4158D0" }
-                        GradientStop { position: 0.55; color: "#9B59D0" }
-                        GradientStop { position: 1.0; color: "#F3805A" }
+                    color: root.dockDark ? "#161618" : "#d8d8dc"
+                    Image {
+                        id: previewWallpaper
+                        anchors.fill: parent
+                        source: root.fileUrl(root.wallpaperFor(root.monitor || root.monitorPrimary))
+                        sourceSize: Qt.size(640, 320)
+                        fillMode: Image.PreserveAspectCrop
+                        asynchronous: true
+                        smooth: true
+                        visible: status === Image.Ready
+                        onStatusChanged: if (status === Image.Ready) Qt.callLater(previewBackdrop.scheduleUpdate)
                     }
-                    readonly property real base: root.iconSize * 0.5
                     readonly property var apps: root.items.filter(function (i) {
                         return i.kind === "app" && !i.special;
                     }).slice(0, 6)
+                    readonly property real rowUnits: {
+                        var count = apps.length;
+                        var mid = Math.min(2, count - 1);
+                        var units = count + Math.max(0, count - 1) * root.spacing / Math.max(1, root.previewIconSize);
+                        if (root.magnificationEnabled) {
+                            for (var i = 0; i < count; i++) {
+                                var d = Math.abs(i - mid);
+                                var f = d === 0 ? 1 : (d === 1 ? 0.5 : (d === 2 ? 0.12 : 0));
+                                units += (root.magnification - 1) * f;
+                            }
+                        }
+                        return Math.max(1, units);
+                    }
+                    readonly property real base: Math.min(root.previewIconSize * 0.45, 50,
+                        Math.max(24, (width - 32) / rowUnits))
+                    readonly property real previewUnit: base / Math.max(1, root.previewIconSize)
+                    readonly property real previewSpacing: root.spacing * base / Math.max(1, root.previewIconSize)
+                    readonly property real blurPad: 24
+                    Rectangle {
+                        anchors.fill: parent
+                        color: root.dockDark ? Qt.rgba(0.02, 0.02, 0.03, 0.24) : Qt.rgba(1, 1, 1, 0.12)
+                    }
 
                     Rectangle {
                         id: pbar
                         anchors.horizontalCenter: parent.horizontalCenter
                         anchors.bottom: parent.bottom
-                        anchors.bottomMargin: 10 + root.margin * 0.5
-                        width: prow.width + 16
-                        height: pv.base + 14
-                        radius: root.cornerRadius * 0.6
-                        color: root.dockDark ? Qt.rgba(0.10, 0.10, 0.11, root.glassOpacity)
-                                             : Qt.rgba(1, 1, 1, root.glassOpacity * 0.55)
-                        border.width: 1
-                        border.color: root.dockDark ? Qt.rgba(1, 1, 1, 0.18) : Qt.rgba(1, 1, 1, 0.45)
+                        anchors.bottomMargin: Math.max(1, root.margin * pv.previewUnit)
+                        width: prow.width + 16 * pv.previewUnit
+                        height: pv.base + 14 * pv.previewUnit
+                        radius: root.cornerRadius * pv.previewUnit
+                        clip: true
+                        color: "transparent"
+                        MultiEffect {
+                            x: -pv.blurPad
+                            y: -pv.blurPad
+                            width: parent.width + 2 * pv.blurPad
+                            height: parent.height + 2 * pv.blurPad
+                            source: previewBackdrop
+                            autoPaddingEnabled: false
+                            blurEnabled: true
+                            blurMax: 32
+                            blur: Math.min(1.0, root.glassBlur / 32)
+                            maskEnabled: true
+                            maskSource: glassMask
+                        }
+                        Rectangle {
+                            anchors.fill: parent
+                            radius: parent.radius
+                            color: root.dockDark ? Qt.rgba(0.10, 0.10, 0.11, root.glassOpacity)
+                                                 : Qt.rgba(1, 1, 1, root.glassOpacity * 0.55)
+                            border.width: 1
+                            border.color: root.dockDark ? Qt.rgba(1, 1, 1, 0.18) : Qt.rgba(1, 1, 1, 0.45)
+                        }
+                        Rectangle {
+                            id: glassMask
+                            anchors.fill: parent
+                            radius: parent.radius
+                            color: "white"
+                            visible: false
+                            layer.enabled: true
+                        }
+                    }
+                    ShaderEffectSource {
+                        id: previewBackdrop
+                        sourceItem: previewWallpaper
+                        width: pbar.width + 2 * pv.blurPad
+                        height: pbar.height + 2 * pv.blurPad
+                        sourceRect: Qt.rect(pbar.x - pv.blurPad, pbar.y - pv.blurPad, width, height)
+                        textureSize: Qt.size(Math.max(1, Math.round(width * 1.5)), Math.max(1, Math.round(height * 1.5)))
+                        live: false
+                        hideSource: false
+                        visible: false
+                        Component.onCompleted: Qt.callLater(scheduleUpdate)
+                    }
+                    Connections {
+                        target: pbar
+                        function onXChanged() { previewBackdrop.scheduleUpdate(); }
+                        function onYChanged() { previewBackdrop.scheduleUpdate(); }
+                        function onWidthChanged() { previewBackdrop.scheduleUpdate(); }
+                        function onHeightChanged() { previewBackdrop.scheduleUpdate(); }
                     }
                     Row {
                         id: prow
                         anchors.horizontalCenter: pbar.horizontalCenter
                         anchors.bottom: pbar.bottom
-                        anchors.bottomMargin: 7
-                        spacing: root.spacing * 0.5
+                        anchors.bottomMargin: 7 * pv.previewUnit
+                        spacing: pv.previewSpacing
                         Repeater {
                             model: pv.apps
                             delegate: Item {
                                 id: pi
                                 required property var modelData
                                 required property int index
-                                width: pv.base
+                                readonly property real previewScale: root.magnificationEnabled
+                                    ? 1 + (root.magnification - 1) * f : 1
+                                width: pv.base * previewScale
                                 height: pv.base
                                 readonly property real artScale: root.iconArtScale(modelData)
                                 readonly property int mid: Math.min(2, pv.apps.length - 1)
@@ -3280,17 +3358,38 @@ Scope {
                                 readonly property real f: d === 0 ? 1 : (d === 1 ? 0.5 : (d === 2 ? 0.12 : 0))
                                 Image {
                                     id: pimg
-                                    width: pv.base * pi.artScale
+                                    width: pv.base * root.iconScale * pi.artScale
                                     height: width
-                                    anchors.centerIn: parent
-                                    visible: false
-                                    source: root.iconSrc(pi.modelData.icon)
-                                    sourceSize: Qt.size(96, 96)
+                                    anchors.horizontalCenter: parent.horizontalCenter
+                                    anchors.bottom: parent.bottom
+                                    visible: !root.iconTile
+                                    source: root.iconTile ? "" : root.iconSrc(pi.modelData.icon)
+                                    sourceSize: Qt.size(192, 192)
                                     fillMode: Image.PreserveAspectFit
                                     smooth: true
                                     mipmap: true
                                 }
+                                IconTile {
+                                    width: pv.base
+                                    height: pv.base
+                                    anchors.horizontalCenter: parent.horizontalCenter
+                                    anchors.bottom: parent.bottom
+                                    visible: root.iconTile
+                                    source: root.iconSrc(pi.modelData.icon)
+                                    iconScale: root.iconScale * pi.artScale
+                                    corner: root.iconCorner
+                                    power: root.iconPower
+                                    edge: root.iconEdge
+                                    rim: root.iconRim
+                                    tint: root.iconTint
+                                    tintStrength: root.iconTintStrength
+                                    tintColor: root.iconTintColor
+                                    active: root.iconTile
+                                    transformOrigin: Item.Bottom
+                                    scale: pi.previewScale
+                                }
                                 MultiEffect {
+                                    visible: !root.iconTile
                                     anchors.fill: pimg
                                     source: pimg
                                     saturation: root.iconTint ? -0.75 * root.iconTintStrength : 0.0
@@ -3299,8 +3398,7 @@ Scope {
                                     contrast: root.iconTint ? 0.04 * root.iconTintStrength : 0.0
                                     colorizationColor: root.iconTintColor
                                     transformOrigin: Item.Bottom
-                                    scale: root.magnificationEnabled ? 1 + (root.magnification - 1) * pi.f : 1
-                                    Behavior on scale { NumberAnimation { duration: 120 } }
+                                    scale: pi.previewScale
                                 }
                             }
                         }
@@ -3313,12 +3411,21 @@ Scope {
                         t: pal
                         title: I18n.tr("Size")
                         SSlider {
+                            id: sizeSlider
                             t: pal
+                            glass: false
                             from: 32; to: 128; stepSize: 1
-                            value: root.iconSize
+                            value: root.pendingIconSize
                             leftLabel: I18n.tr("Small"); rightLabel: I18n.tr("Large")
                             resetValue: 52
-                            onMoved: v => root.iconSize = Math.round(v)
+                            onMoved: v => root.pendingIconSize = Math.round(v)
+                            onPressedChanged: root.sizeAdjusting = pressed
+                            onReleased: {
+                                root.iconSize = root.pendingIconSize;
+                                root.previewIconSize = root.pendingIconSize;
+                                root.sizeAdjusting = false;
+                                saveTimer.restart();
+                            }
                         }
                     }
                     SRow {
@@ -3417,6 +3524,86 @@ Scope {
                     t: pal
                     SRow {
                         t: pal
+                        title: I18n.tr("Unified icon grid")
+                        subtitle: I18n.tr("Sizes every icon to the same grid")
+                        SSwitch { t: pal; checked: root.iconTile; onToggled: v => root.iconTile = v }
+                    }
+                    SRow {
+                        t: pal
+                        title: I18n.tr("Shape")
+                        opacity: root.iconTile ? 1 : 0.45
+                        SSegmented {
+                            t: pal
+                            enabled: root.iconTile
+                            property var ids: ["rounded", "squircle"]
+                            model: [I18n.tr("Rounded"), I18n.tr("Squircle")]
+                            segWidth: 80
+                            current: ids.indexOf(root.iconShape)
+                            onPicked: i => root.iconShape = ids[i]
+                        }
+                    }
+                    SRow {
+                        t: pal
+                        visible: root.iconShape === "rounded"
+                        title: I18n.tr("Shape roundness")
+                        opacity: root.iconTile ? 1 : 0.45
+                        SSlider {
+                            t: pal
+                            enabled: root.iconTile
+                            from: 0; to: 0.5; stepSize: 0.005
+                            value: root.iconCorner
+                            leftLabel: I18n.tr("Square"); rightLabel: I18n.tr("Circle")
+                            resetValue: 0.245
+                            onMoved: v => root.iconCorner = v
+                        }
+                    }
+                    SRow {
+                        t: pal
+                        title: I18n.tr("Icon fill")
+                        subtitle: I18n.tr("How much of its cell each icon fills")
+                        opacity: root.iconTile ? 1 : 0.45
+                        SSlider {
+                            t: pal
+                            enabled: root.iconTile
+                            from: 0.5; to: 1.2; stepSize: 0.01
+                            value: root.iconScale
+                            leftLabel: I18n.tr("Less"); rightLabel: I18n.tr("More")
+                            resetValue: 1
+                            onMoved: v => root.iconScale = v
+                        }
+                    }
+                    SRow {
+                        t: pal
+                        title: I18n.tr("Edge light")
+                        subtitle: I18n.tr("A thin light along the edge of every icon")
+                        opacity: root.iconTile ? 1 : 0.45
+                        SSlider {
+                            t: pal
+                            enabled: root.iconTile
+                            from: 0; to: 2; stepSize: 0.05
+                            value: root.iconRim
+                            leftLabel: I18n.tr("Off"); rightLabel: I18n.tr("Strong")
+                            resetValue: 1
+                            onMoved: v => root.iconRim = v
+                        }
+                    }
+                    SRow {
+                        t: pal
+                        title: I18n.tr("Edge smoothness")
+                        subtitle: I18n.tr("How softly the edge of every icon fades")
+                        opacity: root.iconTile ? 1 : 0.45
+                        SSlider {
+                            t: pal
+                            enabled: root.iconTile
+                            from: 0.5; to: 3; stepSize: 0.1
+                            value: root.iconEdge
+                            leftLabel: I18n.tr("Sharp"); rightLabel: I18n.tr("Soft")
+                            resetValue: 2
+                            onMoved: v => root.iconEdge = v
+                        }
+                    }
+                    SRow {
+                        t: pal
                         title: I18n.tr("Icon spacing")
                         SSlider {
                             t: pal
@@ -3427,6 +3614,10 @@ Scope {
                             onMoved: v => root.spacing = Math.round(v)
                         }
                     }
+                }
+
+                SCard {
+                    t: pal
                     SRow {
                         t: pal
                         title: I18n.tr("Distance from screen edge")
@@ -5884,6 +6075,7 @@ Scope {
                                 layer.effect: MultiEffect { maskEnabled: true; maskSource: curMask; maskThresholdMin: 0.5; maskSpreadAtMin: 1.0 }
                                 Rectangle { anchors.fill: parent; color: pal.ctrl }
                                 Image {
+                                    id: previewWallpaper
                                     anchors.fill: parent
                                     source: wpPane.curStill !== "" ? "file://" + wpPane.curStill : ""
                                     sourceSize.width: 520
@@ -6479,16 +6671,16 @@ Scope {
         glassControlsSplit = false;
         iconTint = false; iconTintColor = "#0a84ff"; iconTintStrength = 1.0;
         hideMode = "smart"; hideDelay = 450; monitor = "";
-        showTrash = true; showLabels = true; showIndicators = true; showRunningApps = true; bounceOnLaunch = true; showThumbs = true; windowCapture = true; glassLive = true;
+        showTrash = true; showLabels = true; showIndicators = true; iconTile = true; iconRim = 1.0; iconEdge = 2.0; iconScale = 1.0; iconShape = "rounded"; iconCorner = 0.245; showRunningApps = true; bounceOnLaunch = true; showThumbs = true; windowCapture = true; glassLive = true;
         }
 
     // ── settings persistence (~/.config/macdock/settings.json) ──
     readonly property string settingsSig: [dockEnabled, settingsEnabled, desktopIcons, desktopTrash, desktopIconSize, desktopDoubleClickAction, desktopDoubleClickCommand, desktopWidgetsVisible, iconSize, magnification, magnificationEnabled, spacing, margin,
         cornerRadius, darkMode, appearanceMode, screenCornerMode, glassOpacity, glassBlur, glassLiquid, glassControlsSplit, dockStyle, wallpaperPath, String(accent), textHighlightMode, fontFamily, hideMode, hideDelay, monitor, lastPrefsPane,
-        showTrash, showLabels, showIndicators, bounceOnLaunch, showThumbs, windowCapture, glassLive, iconTint, iconTintColor, iconTintStrength, showRunningApps, screenTimeEnabled].join("|")
+        showTrash, showLabels, showIndicators, bounceOnLaunch, showThumbs, windowCapture, glassLive, iconTint, iconTintColor, iconTintStrength, iconTile, iconRim, iconEdge, iconScale, iconShape, iconCorner, showRunningApps, screenTimeEnabled].join("|")
     property bool settingsReady: false
     property string lastPrefsPane: "menubar"
-    onSettingsSigChanged: if (settingsReady) saveTimer.restart()
+    onSettingsSigChanged: if (settingsReady && !sizeAdjusting) saveTimer.restart()
     onShowTrashChanged: { rebuild(); if (showTrash) trashCheck(); }
     onShowThumbsChanged: rebuild()
     onWindowCaptureChanged: rebuild()
@@ -6502,7 +6694,7 @@ Scope {
             accent: String(accent), fontFamily: fontFamily,
             textHighlightMode: textHighlightMode,
             hideMode: hideMode, hideDelay: hideDelay, monitor: monitor,
-            showTrash: showTrash, showLabels: showLabels, showIndicators: showIndicators, showRunningApps: showRunningApps,
+            showTrash: showTrash, showLabels: showLabels, showIndicators: showIndicators, iconTile: iconTile, iconRim: iconRim, iconEdge: iconEdge, iconScale: iconScale, iconShape: iconShape, iconCorner: iconCorner, showRunningApps: showRunningApps,
             bounceOnLaunch: bounceOnLaunch, showThumbs: showThumbs, windowCapture: windowCapture, glassLive: glassLive,
             iconTint: iconTint, iconTintColor: iconTintColor, iconTintStrength: iconTintStrength,
             screenTimeEnabled: screenTimeEnabled, lastPrefsPane: lastPrefsPane
@@ -6514,7 +6706,7 @@ Scope {
         if (!o || typeof o !== "object") return;
         var keys = ["dockEnabled", "settingsEnabled", "desktopIcons", "desktopTrash", "desktopIconSize", "desktopDoubleClickAction", "desktopDoubleClickCommand", "desktopWidgetsVisible", "iconSize", "magnification", "magnificationEnabled", "spacing", "margin", "cornerRadius",
                     "darkMode", "appearanceMode", "screenCornerMode", "glassOpacity", "dockStyle", "wallpaperPath", "glassDebug", "glassRim", "glassGrain", "glassLiquid", "glassBlur", "glassControlsSplit", "accent", "textHighlightMode", "fontFamily", "hideMode", "hideDelay", "monitor",
-                    "showTrash", "showLabels", "showIndicators", "showRunningApps", "bounceOnLaunch", "showThumbs", "windowCapture", "glassLive", "iconTint", "iconTintColor", "iconTintStrength", "screenTimeEnabled", "lastPrefsPane"];
+                    "showTrash", "showLabels", "showIndicators", "iconTile", "iconRim", "iconEdge", "iconScale", "iconShape", "iconCorner", "showRunningApps", "bounceOnLaunch", "showThumbs", "windowCapture", "glassLive", "iconTint", "iconTintColor", "iconTintStrength", "screenTimeEnabled", "lastPrefsPane"];
         for (var i = 0; i < keys.length; i++) {
             if (o[keys[i]] === undefined) continue;
             try { root[keys[i]] = o[keys[i]]; } catch (err) { }
@@ -7209,7 +7401,7 @@ Scope {
                 && (root.monitor === "" || modelData.name === root.monitor)
 
             anchors { left: true; right: true; bottom: true }
-            implicitHeight: root.windowHeight
+            implicitHeight: Math.min(modelData.height, root.windowHeight)
             color: "transparent"
 
             exclusionMode: ExclusionMode.Normal
@@ -7896,18 +8088,14 @@ Scope {
                             readonly property real margin: 72      // extra backdrop captured around the Dock (refraction + blur reach)
                             readonly property real padPx: root.dockGlassNew ? 30 : 10   // shader item padding (shadow room); dockglass.frag needs >= 30, the shared shader keeps its original 10
 
-                            // The backdrop is captured over a FIXED rectangle: the Dock at its widest (fully magnified), in 128 px steps, centred on the
-                            // Dock. It used to follow dock.width, and the Dock gets wider and narrower with every pointer move while icons magnify, so
-                            // 3-5 GPU textures (this capture, both blur passes, the blur's own buffers) were re-allocated on EVERY pointer move, and
-                            // the more icons were pinned the bigger they were. That was the stutter / lag of the magnification. Now the textures keep
-                            // their size and only the shader's offset moves.
+                            // Capture the actual Dock bounds in 128 px buckets instead of processing a hypothetical maximum-size region.
                             readonly property real magExtra: root.iconSize * (root.effMag - 1) * (root.magRadius / (root.iconSize + root.spacing) + 1)
                             readonly property real capInner: Math.min(Math.ceil(Math.max(dock.width, root.totalW0 + 2 * root.hPad + magExtra) / 128) * 128,
                                                                       win.modelData.width + 320 - 2 * (padPx + margin))   // the mirrored edge padding is 160 px each side
                             readonly property real capW: capInner + 2 * (padPx + margin)
-                            readonly property real capH: dock.height + 2 * (padPx + margin)
+                            readonly property real capH: Math.ceil((dock.height + 2 * (padPx + margin)) / 128) * 128
                             readonly property real capX: (ui.width - capW) / 2                                   // the Dock is centred in the window
-                            readonly property real capY: ui.height - root.margin - dock.height + (win.modelData.height - ui.height) - padPx - margin   // untucked position
+                            readonly property real capY: ui.height - root.margin - dock.height + (win.modelData.height - ui.height) - padPx - margin
                             ShaderEffectSource {
                                 id: bsrc
                                 sourceItem: glassBackdrop.item
@@ -8122,6 +8310,7 @@ Scope {
                                 required property int index
                                 readonly property var modelData: root.itemMap[key] || ({ kind: "sep", key: key, nA: 0, nS: 0 })
                                 readonly property bool isSep: modelData.kind === "sep"
+                                readonly property bool tileEnabled: root.iconTile && modelData.special !== "trash"
                                 readonly property bool canDrag: !isSep && ((modelData.pinned === true && !modelData.special) || modelData.special === "apps" || (modelData.special === "settings" && modelData.pinned === true))
                                 readonly property bool torn: ui.tearing && ui.tearItem && !isSep && ui.tearItem.key === modelData.key
                                 opacity: (torn ? 0.3 : (isDragged ? 0.92 : 1)) * (leavingCell ? appear : 1)
@@ -8192,21 +8381,23 @@ Scope {
                                     // icon art drawn at ~99%: the dock and the cells keep their size. Whole pixels only: at rest this was
                                     // 51.48 px wide and centred on a fractional x, so the GPU re-sampled the icon texture (blurry) until the
                                     // magnification made it big enough that the blur was no longer noticeable
-                                    width: Math.max(1, Math.round(root.iconSize * 0.99 * cell.artScale * cell.s * cell.appear))
+                                    readonly property real full: Math.max(1, Math.round(root.iconSize * 0.99 * cell.s * cell.appear))
+                                    width: cell.useThumb ? full : Math.max(1, Math.round(full * root.iconScale))
                                     height: width
+                                    readonly property real tile: width - 2 * Math.round(width * 0.04) + 2
                                     x: Math.round((parent.width - width) / 2)
                                     anchors.bottom: parent.bottom
-                                    anchors.bottomMargin: Math.round(lift + cell.artBottomInset)
+                                    anchors.bottomMargin: Math.round(lift) + Math.round((full - width) / 2)
                                     source: cell.isSep ? "" : root.cellIconSrc(cell.modelData)
-                                    sourceSize: Qt.size(Math.ceil(root.iconSize * root.magnification * 1.25),
-                                                        Math.ceil(root.iconSize * root.magnification * 1.25))
+                                    sourceSize: Qt.size(256, 256)
                                     fillMode: Image.PreserveAspectFit
                                     smooth: true
                                     mipmap: true
                                     asynchronous: true
                                 }
                                 MultiEffect {
-                                    visible: !cell.isSep && !cell.thumbReady
+                                    id: iconFx
+                                    visible: !cell.tileEnabled && !cell.isSep && !cell.thumbReady
                                     source: img
                                     anchors.fill: img
                                     shadowEnabled: true
@@ -8221,8 +8412,22 @@ Scope {
                                     contrast: root.iconTint ? 0.04 * root.iconTintStrength : 0.0
                                     colorizationColor: root.iconTintColor
                                 }
+                                IconTile {
+                                    anchors.fill: img
+                                    visible: cell.tileEnabled && !cell.isSep && !cell.thumbReady
+                                    source: img.source.toString()
+                                    active: cell.tileEnabled && !cell.isSep && !cell.thumbReady
+                                    corner: root.iconCorner
+                                    power: root.iconPower
+                                    edge: root.iconEdge
+                                    rim: root.iconRim
+                                    tint: root.iconTint
+                                    tintStrength: root.iconTintStrength
+                                    tintColor: root.iconTintColor
+                                    pressed: ma.pressed
+                                }
+                            // ── window thumbnail (same box as the icon, so magnification just works) ──
 
-                                // ── window thumbnail (same box as the icon, so magnification just works) ──
                                 Item {
                                     id: th
                                     anchors.fill: img
@@ -8273,8 +8478,7 @@ Scope {
                                     x: img.x + img.width - width + 3
                                     y: img.y + img.height - height + 3
                                     source: img.source
-                                    sourceSize: Qt.size(Math.ceil(root.iconSize * root.magnification * 0.6),
-                                                        Math.ceil(root.iconSize * root.magnification * 0.6))
+                                    sourceSize: Qt.size(256, 256)
                                     fillMode: Image.PreserveAspectFit
                                     smooth: true
                                     mipmap: true
