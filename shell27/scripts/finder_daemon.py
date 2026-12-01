@@ -62,7 +62,12 @@ def _migrate_meta_path(old_p, new_p):
         save_meta(meta)
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".ico", ".avif"}
+AUDIO_EXTS = {".mp3", ".wav", ".flac", ".ogg", ".opus", ".m4a", ".aac", ".wma", ".aiff"}
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+DOC_EXTS = {
+    ".docx", ".doc", ".odt", ".rtf", ".xlsx", ".xls", ".ods",
+    ".pptx", ".ppt", ".odp", ".txt", ".md", ".csv", ".html"
+}
 TEXT_EXTS = {
     ".txt", ".md", ".markdown", ".json", ".qml", ".js", ".ts", ".py", ".sh",
     ".rs", ".c", ".cpp", ".h", ".hpp", ".css", ".html", ".xml", ".yaml", ".yml",
@@ -1756,7 +1761,13 @@ def _finish_paste(transfer_id, state):
     for parent in state["sourceParents"]:
         if parent != str(state["dest"]):
             emit({"event": "mutated", "path": parent})
-    emit({"event": "pasteFinished", "transferId": transfer_id})
+    seen = set()
+    affected = []
+    for p in state.get("affected", []):
+        if p not in seen:
+            seen.add(p)
+            affected.append(p)
+    emit({"event": "pasteFinished", "transferId": transfer_id, "dest": str(state["dest"]), "paths": affected})
 
 
 def _apply_paste_choice(state, task, choice, new_name=""):
@@ -1770,6 +1781,7 @@ def _apply_paste_choice(state, task, choice, new_name=""):
         if mode == "move":
             children.append({"src": src, "dst": dst, "cleanup": True})
         state["tasks"] = children + state["tasks"]
+        state["affected"].append(str(dst))
         return
     if choice == "replace":
         _remove_paste_target(dst)
@@ -1781,6 +1793,7 @@ def _apply_paste_choice(state, task, choice, new_name=""):
         else:
             dst = _unique_paste_path(dst)
     _copy_or_move_paste(src, dst, mode)
+    state["affected"].append(str(dst))
     if choice != "replace":
         state["recorded"].append({"op": mode, "src": str(src), "dst": str(dst)})
 
@@ -1806,6 +1819,7 @@ def _advance_paste(transfer_id):
         if not dst.exists() and not dst.is_symlink():
             _copy_or_move_paste(src, dst, state["mode"])
             state["recorded"].append({"op": state["mode"], "src": str(src), "dst": str(dst)})
+            state["affected"].append(str(dst))
             continue
         choice = state.get("applyAll")
         if choice:
@@ -1852,6 +1866,7 @@ def handle_paste(cmd):
         "sourceParents": set(),
         "applyAll": None,
         "recorded": [],
+        "affected": [],
     }
     _advance_paste(transfer_id)
 
@@ -2399,12 +2414,165 @@ def handle_time_machine(cmd):
     emit({"event": "infoModalResult", "title": "Time Machine Snapshots", "path": ps, "lines": lines})
 
 
+def _unique_convert_path(parent: Path, stem: str, ext: str) -> Path:
+    out = parent / f"{stem}{ext}"
+    i = 2
+    while out.exists() or out.is_symlink():
+        out = parent / f"{stem} {i}{ext}"
+        i += 1
+    return out
+
+
+_AUDIO_FFMPEG_ARGS = {
+    "mp3": ["-vn", "-c:a", "libmp3lame", "-q:a", "2"],
+    "wav": ["-vn", "-c:a", "pcm_s16le"],
+    "flac": ["-vn", "-c:a", "flac"],
+    "ogg": ["-vn", "-c:a", "libvorbis", "-q:a", "5"],
+    "m4a": ["-vn", "-c:a", "aac", "-b:a", "192k"],
+}
+
+_VIDEO_FFMPEG_ARGS = {
+    "mp4": ["-c:v", "libx264", "-preset", "medium", "-crf", "22", "-c:a", "aac", "-b:a", "192k"],
+    "mkv": ["-c:v", "libx264", "-preset", "medium", "-crf", "22", "-c:a", "aac", "-b:a", "192k"],
+    "mov": ["-c:v", "libx264", "-preset", "medium", "-crf", "22", "-c:a", "aac", "-b:a", "192k"],
+    "webm": ["-c:v", "libvpx-vp9", "-crf", "30", "-b:v", "0", "-c:a", "libopus"],
+    "gif": ["-vf", "fps=15,scale=640:-1:flags=lanczos", "-loop", "0"],
+}
+
+
+def _convert_single_item(p: Path, target_fmt: str) -> str:
+    src_ext = p.suffix.lower()
+    fmt = target_fmt.lower().lstrip(".")
+    out_ext = ".jpg" if fmt in ("jpg", "jpeg") else f".{fmt}"
+
+    if src_ext in IMAGE_EXTS:
+        if fmt == "pdf":
+            from PIL import Image
+            out = _unique_convert_path(p.parent, p.stem, ".pdf")
+            with Image.open(p) as im:
+                im.convert("RGB").save(out, "PDF")
+            return str(out)
+        if fmt in ("png", "jpg", "jpeg", "webp", "bmp", "gif", "ico"):
+            out = _unique_convert_path(p.parent, p.stem, out_ext)
+            if src_ext == ".svg":
+                tool = shutil.which("magick") or shutil.which("convert")
+                if not tool:
+                    raise RuntimeError("ImageMagick is required to convert SVG files")
+                subprocess.run([tool, str(p), str(out)], check=True, capture_output=True)
+                return str(out)
+            from PIL import Image
+            with Image.open(p) as im:
+                if fmt in ("jpg", "jpeg"):
+                    im.convert("RGB").save(out, "JPEG", quality=92)
+                elif fmt == "webp":
+                    im.save(out, "WEBP", quality=90)
+                elif fmt == "ico":
+                    im.convert("RGBA").save(out, "ICO", sizes=[(256, 256), (128, 128), (64, 64), (32, 32), (16, 16)])
+                elif fmt == "bmp":
+                    im.convert("RGB").save(out, "BMP")
+                elif fmt == "gif":
+                    im.convert("RGBA").save(out, "GIF")
+                else:
+                    im.save(out, "PNG")
+            return str(out)
+
+    if src_ext in AUDIO_EXTS or src_ext in VIDEO_EXTS:
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            raise RuntimeError("ffmpeg is required for audio/video conversion")
+        ff_args = _AUDIO_FFMPEG_ARGS.get(fmt) or (_VIDEO_FFMPEG_ARGS.get(fmt) if src_ext in VIDEO_EXTS else None)
+        if ff_args is not None:
+            out = _unique_convert_path(p.parent, p.stem, out_ext)
+            subprocess.run([ffmpeg, "-y", "-i", str(p), *ff_args, str(out)], check=True, capture_output=True)
+            return str(out)
+
+    if src_ext == ".pdf" and fmt in ("png", "jpg", "jpeg"):
+        pdftoppm = shutil.which("pdftoppm")
+        if not pdftoppm:
+            raise RuntimeError("pdftoppm is required to convert PDF pages to images")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            prefix = Path(tmpdir) / "page"
+            flag = "-png" if fmt == "png" else "-jpeg"
+            cmd = [pdftoppm, flag, "-r", "150"]
+            if fmt in ("jpg", "jpeg"):
+                cmd += ["-jpegopt", "quality=92"]
+            cmd += [str(p), str(prefix)]
+            subprocess.run(cmd, check=True, capture_output=True)
+            pages = sorted(Path(tmpdir).glob(f"page*{out_ext}"))
+            if not pages:
+                raise RuntimeError("No pages rendered from PDF")
+            last_out = ""
+            if len(pages) == 1:
+                out = _unique_convert_path(p.parent, p.stem, out_ext)
+                shutil.move(str(pages[0]), str(out))
+                last_out = str(out)
+            else:
+                for idx, pg in enumerate(pages, start=1):
+                    out = _unique_convert_path(p.parent, f"{p.stem} - Page {idx}", out_ext)
+                    shutil.move(str(pg), str(out))
+                    last_out = str(out)
+            return last_out
+
+    if src_ext in DOC_EXTS and fmt in ("pdf", "docx", "odt", "txt"):
+        lo = shutil.which("libreoffice") or shutil.which("soffice")
+        if not lo:
+            raise RuntimeError("LibreOffice is required to convert documents")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            subprocess.run(
+                [lo, "--headless", "--convert-to", fmt, "--outdir", tmpdir, str(p)],
+                check=True, capture_output=True
+            )
+            generated = Path(tmpdir) / f"{p.stem}{out_ext}"
+            if not generated.exists():
+                candidates = list(Path(tmpdir).glob(f"*{out_ext}"))
+                if not candidates:
+                    raise RuntimeError(f"LibreOffice did not produce a .{fmt} file")
+                generated = candidates[0]
+            out = _unique_convert_path(p.parent, p.stem, out_ext)
+            shutil.move(str(generated), str(out))
+            return str(out)
+
+    raise RuntimeError(f"Unsupported conversion: {src_ext or p.name} -> .{fmt}")
+
+
+def _run_convert_task(paths, parent, target_fmt):
+    fmt = target_fmt.lower().lstrip(".")
+    emit({"event": "busy", "label": f"Converting {len(paths)} item{'s' if len(paths) != 1 else ''} to {fmt.upper()}…"})
+    last_out = ""
+    errors = []
+    for p in paths:
+        if not p.is_file():
+            continue
+        try:
+            res = _convert_single_item(p, fmt)
+            if res:
+                last_out = res
+        except subprocess.CalledProcessError as e:
+            msg = e.stderr.decode("utf-8", "replace").strip().splitlines()
+            errors.append(msg[-1] if msg else str(e))
+        except Exception as e:
+            errors.append(str(e))
+    if last_out:
+        emit({"event": "mutated", "path": parent, "select": last_out})
+        emit({"event": "busyDone", "label": f"Converted to {fmt.upper()}"})
+    elif errors:
+        emit({"event": "busyDone", "label": ""})
+        emit({"event": "error", "message": f"Convert failed: {errors[0]}"})
+    else:
+        emit({"event": "busyDone", "label": ""})
+        emit({"event": "error", "message": f"No convertible files selected for {fmt.upper()}"})
+
+
 def handle_quick_action(cmd):
     action = cmd.get("action", "")
     paths = [Path(p) for p in cmd.get("paths", []) if Path(p).exists()]
     if not paths:
         return
     parent = str(paths[0].parent)
+    if action in ("toPng", "toJpg") or action.startswith("convertTo:"):
+        fmt = "png" if action == "toPng" else ("jpg" if action == "toJpg" else action.split(":", 1)[1])
+        threading.Thread(target=_run_convert_task, args=(paths, parent, fmt), daemon=True).start()
+        return
     if action in ("rotateLeft", "rotateRight"):
         try:
             from PIL import Image

@@ -47,9 +47,7 @@ Scope {
     property var trashing: ({})
     property var pendingTrashPaths: []
     property var pasteConflict: null
-    property string pasteResolution: "replace"
-    property bool pasteApplyAll: false
-    property string pasteNewName: ""
+    property var pendingPasteSelect: []
 
     // ── selection (path → true) ──
     property var selection: ({})
@@ -147,9 +145,22 @@ Scope {
     }
     // forget selected things that are gone after a rescan
     onDisplayItemsChanged: {
-        if (selectionCount === 0) return;
         var alive = {}, m = {}, changed = false;
         for (var i = 0; i < displayItems.length; i++) alive[displayItems[i].path] = true;
+        if (pendingPasteSelect.length > 0) {
+            var matched = {};
+            var any = false;
+            for (var j = 0; j < pendingPasteSelect.length; j++) {
+                var p = pendingPasteSelect[j];
+                if (alive[p]) { matched[p] = true; any = true; }
+            }
+            if (any) {
+                selection = matched;
+                pendingPasteSelect = [];
+                return;
+            }
+        }
+        if (selectionCount === 0) return;
         for (var k in selection) { if (alive[k]) m[k] = true; else changed = true; }
         if (changed) selection = m;
     }
@@ -717,18 +728,25 @@ Scope {
             onRead: line => {
                 try {
                     var ev = JSON.parse(line);
-                    if (ev.event === "mutated") rescan.restart();
+                    if (ev.event === "mutated") {
+                        if (ev.select && (!ev.path || ev.path === root.dir)) root.pendingPasteSelect = [ev.select];
+                        rescan.restart();
+                    }
                     else if (ev.event === "clipboard" && ev.paths && ev.paths.length > 0 && ev.dest) {
                         root.finderSend({ op: "paste", mode: ev.mode === "move" ? "move" : "copy", sources: ev.paths, dest: ev.dest });
                         rescan.restart();
                     }
                     else if (ev.event === "pasteConflict") {
                         root.pasteConflict = ev;
-                        root.pasteResolution = ev.mergeAllowed ? "merge" : "replace";
-                        root.pasteApplyAll = false;
-                        root.pasteNewName = ev.sourceInfo ? ev.sourceInfo.name : "";
-                    } else if (ev.event === "pasteFinished" && root.pasteConflict && root.pasteConflict.transferId === ev.transferId) {
-                        root.pasteConflict = null;
+                    } else if (ev.event === "pasteFinished") {
+                        if (root.pasteConflict && root.pasteConflict.transferId === ev.transferId)
+                            root.pasteConflict = null;
+                        if (ev.paths && ev.paths.length > 0 && (!ev.dest || ev.dest === root.dir)) {
+                            root.pendingPasteSelect = ev.paths.slice();
+                            var nextSel = {};
+                            for (var pIdx = 0; pIdx < ev.paths.length; pIdx++) nextSel[ev.paths[pIdx]] = true;
+                            root.selection = nextSel;
+                        }
                     }
                 } catch (e) {}
             }
@@ -737,10 +755,10 @@ Scope {
     function finderSend(payload) {
         if (finderDaemon.running) finderDaemon.write(JSON.stringify(payload) + "\n");
     }
-    function resolvePasteConflict() {
+    function resolvePasteConflict(choice, applyAll, newName) {
         if (!pasteConflict) return;
-        finderSend({ op: "resolvePaste", transferId: pasteConflict.transferId, choice: pasteResolution,
-            applyAll: pasteApplyAll, newName: pasteNewName });
+        finderSend({ op: "resolvePaste", transferId: pasteConflict.transferId, choice: choice,
+            applyAll: applyAll, newName: newName });
         pasteConflict = null;
     }
     Timer { interval: 3000; repeat: true; running: root.enabled; triggeredOnStart: true; onTriggered: root.scan() }
@@ -1175,7 +1193,9 @@ Scope {
                         var name = it.isApp ? it.name.replace(/\.desktop$/i, "") : it.name;
                         var pinnedToDock = a.dock && a.dock.isDesktopItemPinned
                             ? a.dock.isDesktopItemPinned(it.path, it.isDir, it.isApp ? it.name : "") : false;
-                        return [
+                        var selItems = a.selectedItems();
+                        var hasConvertible = convertOptionsFor(selItems.length ? selItems : [it]).length > 0;
+                        var rows = [
                             { t: "Open", k: "open" },
                             { t: pinnedToDock ? "Remove from Dock" : "Keep in Dock", k: "dockPin" }, { t: "sep" },
                             { t: "Move to Trash", k: "trash", danger: true }, { t: "sep" },
@@ -1185,12 +1205,66 @@ Scope {
                             { t: "Copy", k: "copy" }, { t: "Share\u2026", k: "share" }, { t: "sep" },
                             { t: "tags" }, { t: "Tags\u2026", k: "sub:tags" }, { t: "sep" },
                             { t: "Import from AirDrop   \u203a", k: "sub:airdrop" },
-                            { t: "Quick Actions   \u203a", k: "sub:quick" },
+                            { t: "Quick Actions   \u203a", k: "sub:quick" }
+                        ];
+                        if (hasConvertible) rows.push({ t: "Convert To   \u203a", k: "sub:convert" });
+                        rows.push(
                             { t: "Copy To   \u203a", k: "sub:copyto" }, { t: "Move To   \u203a", k: "sub:moveto" },
                             { t: "Common   \u203a", k: "sub:common" }, { t: "Launch With   \u203a", k: "sub:launch" },
                             { t: "Screen Capture   \u203a", k: "sub:capture" }, { t: "sep" },
                             { t: "Services   \u203a", k: "sub:services" }
-                        ];
+                        );
+                        return rows;
+                    }
+                    function fileExtOf(p) {
+                        var m = String(p || "").match(/\.([^.\/]+)$/);
+                        return m ? m[1].toLowerCase() : "";
+                    }
+                    function convertOptionsFor(list) {
+                        var imgExts = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "ico", "avif"];
+                        var audExts = ["mp3", "wav", "flac", "ogg", "opus", "m4a", "aac", "wma", "aiff"];
+                        var vidExts = ["mp4", "mov", "mkv", "webm", "avi", "m4v"];
+                        var docExts = ["docx", "doc", "odt", "rtf", "xlsx", "xls", "ods", "pptx", "ppt", "odp", "txt", "md", "csv", "html"];
+                        var cats = {}, exts = {}, count = 0;
+                        for (var i = 0; i < (list || []).length; i++) {
+                            var it = list[i];
+                            if (!it || it.isDir || it.isTrash) continue;
+                            var e = fileExtOf(it.path || it.name);
+                            if (!e) continue;
+                            count++;
+                            exts[e === "jpeg" ? "jpg" : e] = true;
+                            if (imgExts.indexOf(e) >= 0) cats.image = true;
+                            else if (audExts.indexOf(e) >= 0) cats.audio = true;
+                            else if (vidExts.indexOf(e) >= 0) cats.video = true;
+                            else if (e === "pdf") cats.pdf = true;
+                            else if (docExts.indexOf(e) >= 0) cats.doc = true;
+                        }
+                        if (count === 0) return [];
+                        var singleExt = Object.keys(exts).length === 1 ? Object.keys(exts)[0] : "";
+                        var out = [], seen = {};
+                        function add(fmt, label) {
+                            if (fmt === singleExt || seen[fmt]) return;
+                            seen[fmt] = true;
+                            out.push({ t: label, k: "qa:convertTo:" + fmt });
+                        }
+                        if (cats.image) {
+                            add("png", "PNG"); add("jpg", "JPEG"); add("webp", "WebP");
+                            add("ico", "ICO"); add("bmp", "BMP"); add("gif", "GIF"); add("pdf", "PDF");
+                        }
+                        if (cats.audio) {
+                            add("mp3", "MP3"); add("wav", "WAV"); add("flac", "FLAC"); add("ogg", "OGG"); add("m4a", "M4A");
+                        }
+                        if (cats.video) {
+                            add("mp3", "MP3 (Audio)"); add("wav", "WAV (Audio)"); add("flac", "FLAC (Audio)"); add("m4a", "M4A (Audio)");
+                            add("mp4", "MP4"); add("mkv", "MKV"); add("webm", "WebM"); add("mov", "MOV"); add("gif", "GIF");
+                        }
+                        if (cats.pdf) {
+                            add("png", "PNG Images"); add("jpg", "JPEG Images");
+                        }
+                        if (cats.doc) {
+                            add("pdf", "PDF"); add("docx", "DOCX"); add("odt", "ODT"); add("txt", "TXT");
+                        }
+                        return out;
                     }
                     function buildSubmenu(id) {
                         if (id === "sortBy") return [
@@ -1210,11 +1284,29 @@ Scope {
                         ];
                         if (id === "airdrop") return [{ t: "\u2039 Back", k: "back" },
                             { t: "Open AirDrop", k: "airdropOpen" }, { t: "Share Selected Items", k: "airdrop" }];
-                        if (id === "quick") return [{ t: "\u2039 Back", k: "back" },
-                            { t: "Rotate Left", k: "qa:rotateLeft" }, { t: "Rotate Right", k: "qa:rotateRight" },
-                            { t: "Create PDF", k: "qa:createPdf" }, { t: "Convert to PNG", k: "qa:toPng" },
-                            { t: "Convert to JPEG", k: "qa:toJpg" }
-                        ];
+                        if (id === "convert") {
+                            var selItems = dctx.app.selectedItems();
+                            var convRows = [{ t: "\u2039 Back", k: "back" }];
+                            var opts = convertOptionsFor(selItems.length ? selItems : [dctx.item]);
+                            for (var ci = 0; ci < opts.length; ci++) convRows.push(opts[ci]);
+                            return convRows;
+                        }
+                        if (id === "quick") {
+                            var qSel = dctx.app.selectedItems();
+                            var qItems = qSel.length ? qSel : (dctx.item ? [dctx.item] : []);
+                            var hasImg = qItems.some(function (q) { return q && q.kind === "Image"; });
+                            var hasFile = qItems.some(function (q) { return q && !q.isDir && !q.isTrash; });
+                            var qRows = [{ t: "\u2039 Back", k: "back" }];
+                            if (hasImg) {
+                                qRows.push({ t: "Rotate Left", k: "qa:rotateLeft" });
+                                qRows.push({ t: "Rotate Right", k: "qa:rotateRight" });
+                                qRows.push({ t: "Create PDF", k: "qa:createPdf" });
+                            }
+                            var qOpts = convertOptionsFor(qItems);
+                            if (qOpts.length > 0) qRows.push({ t: "Convert To   \u203a", k: "sub:convert" });
+                            if (hasFile) qRows.push({ t: "Toggle Executable (+x)", k: "qa:toggleExec" });
+                            return qRows;
+                        }
                         if (id === "tags") {
                             var tagRows = [{ t: "\u2039 Back", k: "back" }];
                             for (var ti = 0; ti < dctx.app.finderTags.length; ti++) tagRows.push({ t: dctx.app.finderTags[ti].name, k: "tag:" + dctx.app.finderTags[ti].name });
@@ -1299,23 +1391,8 @@ Scope {
                         else if (k === "copy") a.finderSend({ op: "clipboardSet", paths: sel.map(function (s2) { return s2.path; }), mode: "copy" });
                         else if (k === "share" && a.hub && a.hub.airdrop && a.hub.airdrop.stagePaths) a.hub.airdrop.stagePaths(sel.map(function (s2) { return s2.path; }));
                         else if (k === "trash" && it) a.trashMany(sel.filter(function (s) { return !s.isTrash; }).map(function (s) { return s.path; }));
-                        else if (k === "siri" && a.hub && a.hub.toggleSiri) a.hub.toggleSiri();
                         else if (k === "newfolder") a.newFolder();
-                        else if (k === "paste") a.finderSend({ op: "clipboardGet", dest: a.dir });
-                        else if (k === "desktopInfo") previewSheet.begin({ name: "Desktop", path: a.dir, isDir: true, isApp: false, kind: "Folder" }, true);
                         else if (k === "wallpaper" && a.dock) a.dock.openPrefs("wallpaper");
-                        else if (k === "editWidgets") {
-                            if (a.hub && a.hub.widgets) a.hub.widgets.editing = true;
-                            else if (a.dock) a.dock.openPrefs("widgets");
-                        }
-                        else if (k === "useStacks") {
-                            a.useStacks = !a.useStacks;
-                            if (a.useStacks) a.arrangeDesktop("kind", false);
-                        }
-                        else if (k.indexOf("sortBy:") === 0) a.arrangeDesktop(k.substring(7), true);
-                        else if (k === "cleanUp") a.cleanUpDesktop();
-                        else if (k.indexOf("cleanUpBy:") === 0) a.arrangeDesktop(k.substring(10), false);
-                        else if (k === "viewOptions" && a.dock) a.dock.openPrefs("dock");
                         else if (k === "airdrop" && a.hub && a.hub.airdrop && a.hub.airdrop.stagePaths) a.hub.airdrop.stagePaths(sel.map(function (s2) { return s2.path; }));
                         else if (k === "airdropOpen" && a.hub && a.hub.airdrop && a.hub.airdrop.open) a.hub.airdrop.open();
                         else if (k.indexOf("launchWith:") === 0) {
@@ -1401,130 +1478,14 @@ Scope {
                         }
                     }
                 }
-                Rectangle {
-                    visible: root.pasteConflict !== null
+                PasteConflictOverlay {
+                    anchors.fill: parent
                     z: 100
-                    anchors.centerIn: parent
-                    width: Math.min(390, parent.width - 36)
-                    height: conflictCol.implicitHeight + 28
-                    radius: 12
-                    color: root.darkMode ? "#29292D" : "#FFFFFF"
-                    border.width: 1; border.color: root.darkMode ? Qt.rgba(1, 1, 1, 0.18) : Qt.rgba(0, 0, 0, 0.16)
-                    Column {
-                        id: conflictCol
-                        anchors.fill: parent; anchors.margins: 14; spacing: 8
-                        Text {
-                            width: parent.width
-                            text: root.pasteConflict ? (root.pasteConflict.mode === "move" ? "Move conflict" : "Copy conflict") + " · " + (root.pasteConflict.destinationInfo.name || "") : ""
-                            color: root.darkMode ? "white" : "#1D1D1F"; font.family: root.fam; font.pixelSize: 14; font.weight: Font.DemiBold
-                            elide: Text.ElideMiddle
-                        }
-                        Row {
-                            width: parent.width; spacing: 8
-                            Repeater {
-                                model: [
-                                    { title: "Incoming", data: root.pasteConflict ? root.pasteConflict.sourceInfo : ({}) },
-                                    { title: "Existing", data: root.pasteConflict ? root.pasteConflict.destinationInfo : ({}) }
-                                ]
-                                delegate: Rectangle {
-                                    required property var modelData
-                                    width: (conflictCol.width - 8) / 2; height: 66; radius: 7
-                                    color: root.darkMode ? Qt.rgba(1, 1, 1, 0.08) : Qt.rgba(0, 0, 0, 0.05)
-                                    Column {
-                                        anchors.fill: parent; anchors.margins: 7; spacing: 3
-                                        Text { text: modelData.title; color: root.darkMode ? Qt.rgba(1, 1, 1, 0.55) : Qt.rgba(0, 0, 0, 0.5); font.family: root.fam; font.pixelSize: 9 }
-                                        Text { width: parent.width; text: modelData.data.name || ""; color: root.darkMode ? "white" : "#1D1D1F"; font.family: root.fam; font.pixelSize: 10; elide: Text.ElideMiddle }
-                                        Text {
-                                            text: (modelData.data.isDir ? "Folder" : "File") + " · " + root.humanSize(Number(modelData.data.size || 0))
-                                            color: root.darkMode ? Qt.rgba(1, 1, 1, 0.6) : Qt.rgba(0, 0, 0, 0.55); font.family: root.fam; font.pixelSize: 9
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Rectangle {
-                            visible: root.pasteConflict && root.pasteConflict.differences && root.pasteConflict.differences.kind === "text"
-                            width: parent.width; height: Math.min(90, diffBlock.implicitHeight + 12); radius: 6
-                            color: root.darkMode ? Qt.rgba(0, 0, 0, 0.22) : Qt.rgba(0, 0, 0, 0.04)
-                            Text {
-                                id: diffBlock
-                                anchors.fill: parent; anchors.margins: 6
-                                text: root.pasteConflict && root.pasteConflict.differences ? root.pasteConflict.differences.lines.join("\n") : ""
-                                color: root.darkMode ? "white" : "#1D1D1F"; font.family: "monospace"; font.pixelSize: 8
-                                wrapMode: Text.Wrap; maximumLineCount: 8; elide: Text.ElideRight
-                            }
-                        }
-                        Text {
-                            visible: root.pasteConflict && root.pasteConflict.differences && root.pasteConflict.differences.kind === "folder"
-                            width: parent.width
-                            text: {
-                                var d = root.pasteConflict ? root.pasteConflict.differences : null;
-                                return d ? ("Folder differences: " + d.onlyIncoming.length + " incoming-only, " + d.onlyExisting.length + " existing-only, " + d.inBoth.length + " name conflicts") : "";
-                            }
-                            color: root.darkMode ? Qt.rgba(1, 1, 1, 0.65) : Qt.rgba(0, 0, 0, 0.6); font.family: root.fam; font.pixelSize: 9; wrapMode: Text.Wrap
-                        }
-                        ComboBox {
-                            id: desktopConflictChoice
-                            width: parent.width; height: 30
-                            model: root.pasteConflict && root.pasteConflict.mergeAllowed
-                                ? [{ id: "replace", label: "Replace existing item" }, { id: "merge", label: "Merge folders" }, { id: "keepBoth", label: "Keep both with a new name" }, { id: "skip", label: "Skip this item" }]
-                                : [{ id: "replace", label: "Replace existing item" }, { id: "keepBoth", label: "Keep both with a new name" }, { id: "skip", label: "Skip this item" }]
-                            textRole: "label"
-                            currentIndex: {
-                                for (var i = 0; i < model.length; i++) if (model[i].id === root.pasteResolution) return i;
-                                return 0;
-                            }
-                            onActivated: index => {
-                                root.pasteResolution = model[index].id;
-                                if (root.pasteResolution === "keepBoth" && !root.pasteNewName && root.pasteConflict)
-                                    root.pasteNewName = root.pasteConflict.sourceInfo.name;
-                            }
-                            contentItem: Text {
-                                leftPadding: 8; rightPadding: 26
-                                text: desktopConflictChoice.displayText
-                                color: root.darkMode ? "white" : "#1D1D1F"; font.family: root.fam; font.pixelSize: 10; verticalAlignment: Text.AlignVCenter
-                                elide: Text.ElideRight
-                            }
-                            background: Rectangle {
-                                radius: 6
-                                color: root.darkMode ? Qt.rgba(1, 1, 1, 0.1) : Qt.rgba(0, 0, 0, 0.06)
-                                border.width: 1; border.color: root.darkMode ? Qt.rgba(1, 1, 1, 0.18) : Qt.rgba(0, 0, 0, 0.15)
-                            }
-                        }
-                        Rectangle {
-                            visible: root.pasteResolution === "keepBoth"
-                            width: parent.width; height: 30; radius: 6
-                            color: root.darkMode ? Qt.rgba(1, 1, 1, 0.08) : "white"
-                            border.width: 1; border.color: root.darkMode ? Qt.rgba(1, 1, 1, 0.2) : Qt.rgba(0, 0, 0, 0.18)
-                            TextInput {
-                                anchors.fill: parent; anchors.leftMargin: 8; anchors.rightMargin: 8
-                                verticalAlignment: TextInput.AlignVCenter
-                                text: root.pasteNewName; onTextChanged: root.pasteNewName = text
-                                color: root.darkMode ? "white" : "#1D1D1F"; font.family: root.fam; font.pixelSize: 11; clip: true
-                            }
-                        }
-                        Row {
-                            width: parent.width; spacing: 6
-                            Rectangle {
-                                width: 18; height: 18; radius: 4; anchors.verticalCenter: parent.verticalCenter
-                                color: root.pasteApplyAll ? root.accent : "transparent"
-                                border.width: 1; border.color: root.darkMode ? Qt.rgba(1, 1, 1, 0.55) : Qt.rgba(0, 0, 0, 0.45)
-                                Text { anchors.centerIn: parent; text: root.pasteApplyAll ? "✓" : ""; color: "white"; font.pixelSize: 12 }
-                                MouseArea { anchors.fill: parent; onClicked: root.pasteApplyAll = !root.pasteApplyAll }
-                            }
-                            Text {
-                                text: "Apply this choice to all conflicts"; anchors.verticalCenter: parent.verticalCenter
-                                color: root.darkMode ? "white" : "#1D1D1F"; font.family: root.fam; font.pixelSize: 10
-                                MouseArea { anchors.fill: parent; onClicked: root.pasteApplyAll = !root.pasteApplyAll }
-                            }
-                            Item { width: Math.max(0, parent.width - 205); height: 1 }
-                            Rectangle {
-                                width: 80; height: 28; radius: 6; color: root.accent
-                                Text { anchors.centerIn: parent; text: "Continue"; color: "white"; font.family: root.fam; font.pixelSize: 10; font.weight: Font.DemiBold }
-                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.resolvePasteConflict() }
-                            }
-                        }
-                    }
+                    conflict: root.pasteConflict
+                    darkMode: root.darkMode
+                    fam: root.fam
+                    accent: root.accent
+                    onResolved: (choice, applyAll, newName) => root.resolvePasteConflict(choice, applyAll, newName)
                 }
                 MouseArea {
                     anchors.fill: parent

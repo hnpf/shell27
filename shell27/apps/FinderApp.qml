@@ -1,11 +1,13 @@
 import QtQuick
 import QtQuick.Effects
+import QtQuick.Shapes
 import "../components"
 import QtQuick.Controls
 import Quickshell
 import Quickshell.Io
 import Quickshell.Hyprland
 import "../scripts/js/Fonts.js" as Fonts
+import "../scripts/js/GlassShape.js" as GS
 import "../modules"
 
 Scope {
@@ -157,9 +159,6 @@ Scope {
     property bool shareModalOpen: false
     property bool moveModalOpen: false
     property var pasteConflict: null
-    property string pasteResolution: "replace"
-    property bool pasteApplyAll: false
-    property string pasteNewName: ""
     property string openWithMime: ""
     property string openWithSearch: ""
     property int openWithSelectedIdx: 0
@@ -1165,13 +1164,14 @@ Scope {
         var ry = rubberBandRect.y + iconGrid.contentY;
         var rw = rubberBandRect.width;
         var rh = rubberBandRect.height;
+        var headerH = iconGrid.headerItem ? iconGrid.headerItem.height : 0;
         var cols = Math.max(1, Math.floor(iconGrid.width / iconGrid.cellWidth));
         var newSel = [];
         for (var i = 0; i < items.length; i++) {
             var col = i % cols;
             var row = Math.floor(i / cols);
             var cx = col * iconGrid.cellWidth;
-            var cy = row * iconGrid.cellHeight;
+            var cy = headerH + row * iconGrid.cellHeight;
             var cw = iconGrid.cellWidth;
             var ch = iconGrid.cellHeight;
             if (rx < cx + cw && rx + rw > cx && ry < cy + ch && ry + rh > cy) {
@@ -1253,11 +1253,12 @@ Scope {
             selectedPaths = [];
         } else if (ev.event === "pasteConflict") {
             pasteConflict = ev;
-            pasteResolution = ev.mergeAllowed ? "merge" : "replace";
-            pasteApplyAll = false;
-            pasteNewName = (ev.sourceInfo && ev.sourceInfo.name) || "";
         } else if (ev.event === "pasteFinished") {
             if (pasteConflict && pasteConflict.transferId === ev.transferId) pasteConflict = null;
+            if (ev.paths && ev.paths.length > 0 && (!ev.dest || ev.dest === currentPath)) {
+                selectedPaths = ev.paths.slice();
+                selectionAnchorPath = ev.paths[0];
+            }
         } else if (ev.event === "previewText") {
             previewTextContent = ev.text || "";
         } else if (ev.event === "appsList") {
@@ -1543,7 +1544,7 @@ Scope {
         Shortcut { sequence: "Home"; context: Qt.WindowShortcut; enabled: !win.textInputFocused; onActivated: if (root.items.length > 0) root.selectItem(root.items[0], 0) }
         Shortcut { sequence: "End"; context: Qt.WindowShortcut; enabled: !win.textInputFocused; onActivated: if (root.items.length > 0) root.selectItem(root.items[root.items.length - 1], 0) }
         Shortcut { sequence: "Space"; context: Qt.WindowShortcut; enabled: !win.textInputFocused; onActivated: if (root.primarySelectedItem()) root.quickLookOpen = !root.quickLookOpen }
-        Shortcut { sequence: "Escape"; context: Qt.WindowShortcut; onActivated: { if (win.pathBarEditing) { win.pathBarEditing = false; } else if (root.infoModalOpen) root.infoModalOpen = false; else if (root.tagsModalOpen) root.tagsModalOpen = false; else if (root.shareModalOpen) root.shareModalOpen = false; else if (root.moveModalOpen) root.moveModalOpen = false; else if (bulkRenameModal.opacity > 0.5) bulkRenameModal.close(); else if (renameModal.opacity > 0.5) renameModal.close(); else if (newCategoryModal.opacity > 0.5) newCategoryModal.close(); else if (root.compressOpen) root.compressOpen = false; else if (root.archivePasswordOpen) root.archivePasswordOpen = false; else if (root.openWithOpen) root.openWithOpen = false; else if (root.quickLookOpen) root.quickLookOpen = false; else if (root.getInfoOpen) root.getInfoOpen = false; else if (root.searchExpanded) { root.searchText = ""; root.searchExpanded = false; root.refreshCurrent(); } else root.selectedPaths = []; } }
+        Shortcut { sequence: "Escape"; context: Qt.WindowShortcut; onActivated: { if (win.pathBarEditing) { win.pathBarEditing = false; } else if (root.pasteConflict) { pasteConflictOverlay.skip(); } else if (root.infoModalOpen) root.infoModalOpen = false; else if (root.tagsModalOpen) root.tagsModalOpen = false; else if (root.shareModalOpen) root.shareModalOpen = false; else if (root.moveModalOpen) root.moveModalOpen = false; else if (bulkRenameModal.opacity > 0.5) bulkRenameModal.close(); else if (renameModal.opacity > 0.5) renameModal.close(); else if (newCategoryModal.opacity > 0.5) newCategoryModal.close(); else if (root.compressOpen) root.compressOpen = false; else if (root.archivePasswordOpen) root.archivePasswordOpen = false; else if (root.openWithOpen) root.openWithOpen = false; else if (root.quickLookOpen) root.quickLookOpen = false; else if (root.getInfoOpen) root.getInfoOpen = false; else if (root.searchExpanded) { root.searchText = ""; root.searchExpanded = false; root.refreshCurrent(); } else root.selectedPaths = []; } }
 
         // Main Window Shell
         Rectangle {
@@ -2026,7 +2027,10 @@ Scope {
                             }
                         }
                     }
-                    LiquidScrollBar { flick: sidebarFlick; material: "liquid"; dark: root.darkMode; compact: true }
+                    LiquidScrollBar {
+                        flick: sidebarFlick; material: "liquid"; dark: root.darkMode; compact: true
+                        anchors.right: sidebarFlick.right; anchors.top: sidebarFlick.top; anchors.bottom: sidebarFlick.bottom
+                    }
                 }
             }
 
@@ -2042,10 +2046,38 @@ Scope {
                 Rectangle { anchors.fill: parent; color: root.windowBg; z: -1 }
 
                 // Window drag region across empty toolbar space
-                MouseArea {
-                    x: 0; y: 0; width: parent.width; height: 56; z: 1
-                    acceptedButtons: Qt.LeftButton
-                    onPressed: win.startSystemMove()
+                // PROGRESSIVE BLUR UNDER FLOATING TOOLBAR (true variable-radius shader, macOS / iOS style)
+                Item {
+                    id: topProgressiveBlur
+                    anchors.left: parent.left; anchors.right: parent.right
+                    anchors.top: parent.top
+                    height: toolbar.height + 44
+                    z: 18
+                    visible: root.viewMode === "icon" && width > 0 && height > 0
+                    readonly property real padBottom: 32
+
+                    ShaderEffectSource {
+                        id: progBlurSrc
+                        sourceItem: contentStage
+                        sourceRect: Qt.rect(0, 0, topProgressiveBlur.width, topProgressiveBlur.height + topProgressiveBlur.padBottom)
+                        live: topProgressiveBlur.visible
+                        visible: false
+                    }
+
+                    ShaderEffect {
+                        anchors.fill: parent
+                        property variant source: progBlurSrc
+                        property size texelSize: Qt.size(
+                            1.0 / Math.max(1, topProgressiveBlur.width),
+                            1.0 / Math.max(1, topProgressiveBlur.height + topProgressiveBlur.padBottom)
+                        )
+                        property real heightFrac: topProgressiveBlur.height / Math.max(1, topProgressiveBlur.height + topProgressiveBlur.padBottom)
+                        property real maxRadius: 34.0
+                        property color bgColor: root.windowBg
+                        property real tintStart: 0.52
+                        property real solidTop: 0.14
+                        fragmentShader: Qt.resolvedUrl("../shaders/progblur.frag.qsb")
+                    }
                 }
 
                 // FLOATING LIQUID GLASS TOOLBAR
@@ -2056,14 +2088,12 @@ Scope {
                     height: 54
                     z: 25
 
-                    // Subtle top fade so scrolled items melt smoothly under pills
-                    Rectangle {
+                    // Window drag area behind toolbar controls (also blocks clicks to items scrolled under toolbar)
+                    MouseArea {
                         anchors.fill: parent
-                        gradient: Gradient {
-                            GradientStop { position: 0.0; color: root.windowBg }
-                            GradientStop { position: 0.75; color: Qt.rgba(root.windowBg.r, root.windowBg.g, root.windowBg.b, 0.85) }
-                            GradientStop { position: 1.0; color: "transparent" }
-                        }
+                        z: 0
+                        acceptedButtons: Qt.LeftButton
+                        onPressed: win.startSystemMove()
                     }
 
                     // Left: Sidebar Toggle + < | > Nav Capsule (matching Settings app) + Folder Title
@@ -2736,7 +2766,7 @@ Scope {
                 Item {
                     id: contentStage
                     anchors.left: parent.left; anchors.right: parent.right
-                    anchors.top: trashBanner.bottom
+                    anchors.top: root.viewMode === "icon" ? parent.top : trashBanner.bottom
                     anchors.bottom: bottomChrome.top
 
                     // Right Preview Inspector (when toggled OR in Column View final preview)
@@ -2904,7 +2934,7 @@ Scope {
                         // --- VIEW 1: ICON VIEW ---
                         GridView {
                             id: iconGrid
-                            anchors.fill: parent; anchors.leftMargin: 16; anchors.rightMargin: 16; anchors.topMargin: 10
+                            anchors.fill: parent; anchors.leftMargin: 16; anchors.rightMargin: 16; anchors.topMargin: 0
                             visible: root.viewMode === "icon"
                             clip: true
                             interactive: false
@@ -2912,6 +2942,10 @@ Scope {
                             cellHeight: root.iconScale + 60
                             model: iconGridModel
                             z: 3
+                            header: Item {
+                                width: 1
+                                height: toolbar.height + (tabBar.visible ? tabBar.height : 0) + (trashBanner.visible ? trashBanner.height : 0) + 8
+                            }
                             onCellWidthChanged: Qt.callLater(forceLayout)
                             onCellHeightChanged: Qt.callLater(forceLayout)
                             onCountChanged: Qt.callLater(forceLayout)
@@ -3095,19 +3129,6 @@ Scope {
                                     }
                                 }
                             }
-                            LiquidScrollBar {
-                                id: iconScrollBar
-                                flick: iconGrid
-                                material: "liquid"
-                                dark: root.darkMode
-                                compact: true
-                                anchors.right: iconGrid.right
-                                anchors.rightMargin: -12
-                                anchors.top: iconGrid.top
-                                anchors.bottom: iconGrid.bottom
-                                alwaysVisible: iconGrid.contentHeight > iconGrid.height
-                                z: 250
-                            }
                             property real targetScrollY: 0
                             NumberAnimation {
                                 id: iconScrollAnim
@@ -3142,6 +3163,22 @@ Scope {
                                     }
                                 }
                             }
+                        }
+
+                        LiquidScrollBar {
+                            id: iconScrollBar
+                            flick: iconGrid
+                            material: "liquid"
+                            dark: root.darkMode
+                            compact: false
+                            anchors.right: parent.right
+                            anchors.rightMargin: 2
+                            anchors.top: parent.top
+                            anchors.topMargin: toolbar.height + (tabBar.visible ? tabBar.height : 0) + (trashBanner.visible ? trashBanner.height : 0) + 4
+                            anchors.bottom: parent.bottom
+                            anchors.bottomMargin: 4
+                            alwaysVisible: iconGrid.contentHeight > iconGrid.height
+                            z: 15
                         }
 
                         // --- VIEW 2: LIST VIEW (with inline expandable disclosure triangles!) ---
@@ -5154,156 +5191,24 @@ Scope {
             }
 
             // COPY / MOVE CONFLICT
-            Item {
+            PasteConflictOverlay {
                 id: pasteConflictOverlay
                 anchors.fill: parent
                 z: 650
-                visible: root.pasteConflict !== null
-                Rectangle {
-                    anchors.fill: parent
-                    color: "transparent"
-                    MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons }
-                }
-                Rectangle {
-                    anchors.centerIn: parent
-                    width: Math.min(390, parent.width - 28); height: conflictColumn.implicitHeight + 32
-                    radius: 12
-                    color: root.darkMode ? "#29292D" : "#FFFFFF"
-                    border.width: 1; border.color: root.lineCol
-                    Column {
-                        id: conflictColumn
-                        anchors.fill: parent; anchors.margins: 16; spacing: 10
-                        Text {
-                            width: parent.width
-                            text: root.pasteConflict ? (root.pasteConflict.mode === "move" ? "Move conflict" : "Copy conflict") : ""
-                            color: root.textPrimary; font.family: Fonts.forWeight(Font.Bold, root.fam); font.pixelSize: 15; font.weight: Font.Bold
-                        }
-                        Text {
-                            width: parent.width
-                            text: root.pasteConflict ? ("A file or folder named \"" + root.pasteConflict.destinationInfo.name + "\" already exists at the destination.") : ""
-                            wrapMode: Text.Wrap; color: root.textMuted; font.family: root.fam; font.pixelSize: 12
-                        }
-                        Row {
-                            width: parent.width; spacing: 8
-                            Repeater {
-                                model: [
-                                    { id: "source", title: "Incoming", data: root.pasteConflict ? root.pasteConflict.sourceInfo : ({}) },
-                                    { id: "destination", title: "Existing", data: root.pasteConflict ? root.pasteConflict.destinationInfo : ({}) }
-                                ]
-                                delegate: Rectangle {
-                                    required property var modelData
-                                    width: (conflictColumn.width - 8) / 2; height: 82; radius: 8
-                                    color: root.pillBg
-                                    Column {
-                                        anchors.fill: parent; anchors.margins: 9; spacing: 4
-                                        Text { text: modelData.title; color: root.textMuted; font.family: root.fam; font.pixelSize: 10; font.weight: Font.DemiBold }
-                                        Text { width: parent.width; text: modelData.data.name || ""; color: root.textPrimary; font.family: root.fam; font.pixelSize: 11; elide: Text.ElideMiddle }
-                                        Text {
-                                            text: (modelData.data.isDir ? "Folder" : "File") + "  ·  " + root.humanSize(Number(modelData.data.size || 0))
-                                            color: root.textMuted; font.family: root.fam; font.pixelSize: 10
-                                        }
-                                        Text {
-                                            text: modelData.data.modified ? Qt.formatDateTime(new Date(Number(modelData.data.modified) * 1000), "d MMM yyyy, HH:mm") : ""
-                                            color: root.textMuted; font.family: root.fam; font.pixelSize: 10
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Rectangle {
-                            visible: root.pasteConflict && root.pasteConflict.differences && root.pasteConflict.differences.kind === "text"
-                            width: parent.width; height: Math.min(108, diffText.implicitHeight + 14); radius: 7
-                            color: root.darkMode ? "#1E1E20" : "#F1F2F5"
-                            Text {
-                                id: diffText
-                                anchors.fill: parent; anchors.margins: 7
-                                text: root.pasteConflict && root.pasteConflict.differences ? root.pasteConflict.differences.lines.join("\n") : ""
-                                color: root.textPrimary; font.family: "monospace"; font.pixelSize: 9
-                                wrapMode: Text.Wrap; elide: Text.ElideRight; maximumLineCount: 9
-                            }
-                        }
-                        Text {
-                            visible: root.pasteConflict && root.pasteConflict.differences && root.pasteConflict.differences.kind === "folder"
-                            width: parent.width
-                            text: {
-                                var d = root.pasteConflict ? root.pasteConflict.differences : null;
-                                if (!d) return "";
-                                return "Folder differences: " + d.onlyIncoming.length + " incoming-only, " + d.onlyExisting.length + " existing-only, " + d.inBoth.length + " matching names"
-                                    + (d.inBoth.length ? "\nConflicting names: " + d.inBoth.slice(0, 8).join(", ") : "");
-                            }
-                            color: root.textMuted; font.family: root.fam; font.pixelSize: 10; wrapMode: Text.Wrap
-                        }
-                        ComboBox {
-                            id: conflictChoice
-                            width: parent.width; height: 32
-                            model: root.pasteConflict && root.pasteConflict.mergeAllowed
-                                ? [{ id: "replace", label: "Replace existing item" }, { id: "merge", label: "Merge folders" }, { id: "keepBoth", label: "Keep both with a new name" }, { id: "skip", label: "Skip this item" }]
-                                : [{ id: "replace", label: "Replace existing item" }, { id: "keepBoth", label: "Keep both with a new name" }, { id: "skip", label: "Skip this item" }]
-                            textRole: "label"
-                            currentIndex: {
-                                for (var i = 0; i < model.length; i++) if (model[i].id === root.pasteResolution) return i;
-                                return 0;
-                            }
-                            onActivated: index => {
-                                root.pasteResolution = model[index].id;
-                                if (root.pasteResolution === "keepBoth" && !root.pasteNewName && root.pasteConflict)
-                                    root.pasteNewName = root.pasteConflict.sourceInfo.name;
-                            }
-                            contentItem: Text {
-                                leftPadding: 10; rightPadding: 28
-                                text: conflictChoice.displayText
-                                color: root.textPrimary; font.family: root.fam; font.pixelSize: 11; verticalAlignment: Text.AlignVCenter
-                                elide: Text.ElideRight
-                            }
-                            background: Rectangle { radius: 7; color: root.pillBg; border.width: 1; border.color: root.lineCol }
-                        }
-                        TextField {
-                            visible: root.pasteResolution === "keepBoth"
-                            width: parent.width; height: 32
-                            text: root.pasteNewName
-                            placeholderText: "New destination name"
-                            color: root.textPrimary; placeholderTextColor: root.textMuted
-                            font.family: root.fam; font.pixelSize: 12
-                            background: Rectangle { color: root.darkMode ? "#1E1E20" : "white"; radius: 7; border.width: 1; border.color: root.lineCol }
-                            onTextChanged: root.pasteNewName = text
-                        }
-                        Row {
-                            width: parent.width; spacing: 6
-                            Rectangle {
-                                width: 18; height: 18; radius: 4; anchors.verticalCenter: parent.verticalCenter
-                                color: root.pasteApplyAll ? root.accentBlue : "transparent"
-                                border.width: 1; border.color: root.darkMode ? Qt.rgba(1, 1, 1, 0.55) : Qt.rgba(0, 0, 0, 0.42)
-                                Text { anchors.centerIn: parent; text: root.pasteApplyAll ? "✓" : ""; color: "white"; font.pixelSize: 12; font.weight: Font.Bold }
-                                MouseArea {
-                                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                                    onClicked: root.pasteApplyAll = !root.pasteApplyAll
-                                }
-                            }
-                            Text {
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: "Apply this choice to all conflicts"
-                                color: root.textPrimary; font.family: root.fam; font.pixelSize: 11
-                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.pasteApplyAll = !root.pasteApplyAll }
-                            }
-                        }
-                        Row {
-                            width: parent.width; spacing: 8
-                            Item { width: parent.width - 92; height: 32 }
-                            Rectangle {
-                                width: 92; height: 32; radius: 8; color: root.accentBlue
-                                Text { anchors.centerIn: parent; text: "Continue"; color: "white"; font.family: root.fam; font.pixelSize: 12; font.weight: Font.DemiBold }
-                                MouseArea {
-                                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                                    onClicked: {
-                                        if (!root.pasteConflict) return;
-                                        root.send({ op: "resolvePaste", transferId: root.pasteConflict.transferId,
-                                            choice: root.pasteResolution, applyAll: root.pasteApplyAll, newName: root.pasteNewName });
-                                        root.pasteConflict = null;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                conflict: root.pasteConflict
+                darkMode: root.darkMode
+                fam: root.fam
+                accent: root.accentBlue
+                onResolved: (choice, applyAll, newName) => {
+                    if (!root.pasteConflict) return;
+                    root.send({
+                        op: "resolvePaste",
+                        transferId: root.pasteConflict.transferId,
+                        choice: choice,
+                        applyAll: applyAll,
+                        newName: newName
+                    });
+                    root.pasteConflict = null;
                 }
             }
 
@@ -5422,7 +5327,7 @@ Scope {
             anchor.rect: Qt.rect(anchorX, anchorY, 1, 1)
             anchor.edges: Edges.Bottom | Edges.Right
             anchor.gravity: Edges.Bottom | Edges.Right
-            anchor.adjustment: PopupAdjustment.Flip | PopupAdjustment.Slide
+            anchor.adjustment: PopupAdjustment.Slide
             grabFocus: true
             color: "transparent"
             visible: false
@@ -5430,30 +5335,85 @@ Scope {
             property int anchorX: 0
             property int anchorY: 0
             property string menuKind: "item"
-            property string hoveredSubId: ""
-            property var entries: buildEntries(menuKind, root.contextItem, root.contextApps, root.selectedPaths, root.currentPath, root.clipboardPaths, root.sortBy, root.showPreview, root.showPathBar, root.hfsToolName, root.activeCategoryTarget)
+            property string activeSubId: ""
+            property var entries: activeSubId === ""
+                ? buildEntries(menuKind, root.contextItem, root.contextApps, root.selectedPaths, root.currentPath, root.clipboardPaths, root.sortBy, root.showPreview, root.showPathBar, root.hfsToolName, root.activeCategoryTarget)
+                : [{ kind: "back", id: "back", label: "‹ Back" }].concat(buildSubEntries(activeSubId, root.contextItem, root.contextApps, root.sortBy))
 
-            implicitWidth: menuKind === "item" ? 256 : 220
-            implicitHeight: ctxCol.implicitHeight + 14
+            implicitWidth: menuKind === "item" ? 252 : 220
+            implicitHeight: ctxCol.implicitHeight + 10
 
             function openKind(kind, px, py) {
-                ctxSubPopup.visible = false;
-                hoveredSubId = "";
-                anchorX = px;
-                anchorY = py;
+                activeSubId = "";
                 menuKind = kind;
                 if (kind === "item" && root.contextItem && !root.contextItem.isDir) {
                     root.send({ op: "listApps", path: root.contextItem.path, dark: root.darkMode });
                 } else if (kind === "item") {
                     root.contextApps = [];
                 }
+                anchorX = Math.max(0, px);
+                anchorY = Math.max(0, py);
                 visible = true;
             }
 
             function closeAll() {
-                ctxSubPopup.visible = false;
-                hoveredSubId = "";
+                activeSubId = "";
                 visible = false;
+            }
+
+            function buildSubEntries(id, ctx, apps, sortField) {
+                var out = [];
+                if (id === "openWith") {
+                    var list = (apps || []).slice(0, 8);
+                    for (var i = 0; i < list.length; i++) {
+                        out.push({ kind: "item", id: "openWithApp", label: list[i].name + (list[i].isDefault ? " (default)" : ""), app: list[i] });
+                    }
+                    if (list.length > 0) out.push({ kind: "sep" });
+                    out.push({ kind: "item", id: "openWithOther", label: "Other…" });
+                } else if (id === "quickActions") {
+                    var isImg = !!ctx && ctx.isImage;
+                    var extM = (ctx && !ctx.isDir && ctx.path) ? String(ctx.path).match(/\.([^.\/]+)$/) : null;
+                    var fExt = extM ? extM[1].toLowerCase() : "";
+                    var normExt = fExt === "jpeg" ? "jpg" : fExt;
+                    var addConv = function (fmt, lbl) {
+                        if (fmt !== normExt) out.push({ kind: "item", id: "qaConvert:" + fmt, label: "Convert to " + lbl });
+                    };
+                    if (isImg) {
+                        out.push({ kind: "item", id: "qaRotateLeft", label: "Rotate Left" });
+                        out.push({ kind: "item", id: "qaRotateRight", label: "Rotate Right" });
+                        out.push({ kind: "item", id: "qaPdf", label: "Create PDF" });
+                        addConv("png", "PNG"); addConv("jpg", "JPEG"); addConv("webp", "WebP"); addConv("ico", "ICO"); addConv("bmp", "BMP"); addConv("gif", "GIF");
+                        out.push({ kind: "sep" });
+                    } else if (["mp3", "wav", "flac", "ogg", "opus", "m4a", "aac", "wma", "aiff"].indexOf(fExt) >= 0) {
+                        addConv("mp3", "MP3"); addConv("wav", "WAV"); addConv("flac", "FLAC"); addConv("ogg", "OGG"); addConv("m4a", "M4A");
+                        out.push({ kind: "sep" });
+                    } else if (["mp4", "mov", "mkv", "webm", "avi", "m4v"].indexOf(fExt) >= 0) {
+                        addConv("mp3", "MP3 (Audio)"); addConv("wav", "WAV (Audio)"); addConv("flac", "FLAC (Audio)"); addConv("m4a", "M4A (Audio)");
+                        addConv("mp4", "MP4"); addConv("mkv", "MKV"); addConv("webm", "WebM"); addConv("mov", "MOV"); addConv("gif", "GIF");
+                        out.push({ kind: "sep" });
+                    } else if (fExt === "pdf") {
+                        addConv("png", "PNG Images"); addConv("jpg", "JPEG Images");
+                        out.push({ kind: "sep" });
+                    } else if (["docx", "doc", "odt", "rtf", "xlsx", "xls", "ods", "pptx", "ppt", "odp", "txt", "md", "csv", "html"].indexOf(fExt) >= 0) {
+                        addConv("pdf", "PDF"); addConv("docx", "DOCX"); addConv("odt", "ODT"); addConv("txt", "TXT");
+                        out.push({ kind: "sep" });
+                    }
+                    out.push({ kind: "item", id: "copyPath", label: "Copy Path" });
+                    out.push({ kind: "item", id: "compress", label: "Compress to ZIP" });
+                    if (!!ctx && !ctx.isDir) out.push({ kind: "item", id: "hashes", label: "Show Hashes" });
+                } else if (id === "services") {
+                    out.push({ kind: "item", id: "svcTerminal", label: "Open in Terminal" });
+                    out.push({ kind: "item", id: "copyPath", label: "Copy Path" });
+                    out.push({ kind: "item", id: "svcSize", label: "Calculate Size" });
+                    if (!!ctx && !ctx.isDir) out.push({ kind: "item", id: "svcExec", label: "Toggle Executable (+x)" });
+                } else if (id === "sortBy") {
+                    out.push({ kind: "item", id: "sortName", label: (sortField === "name" ? "✓ " : "    ") + "Name" });
+                    out.push({ kind: "item", id: "sortDate", label: (sortField === "date" ? "✓ " : "    ") + "Date Modified" });
+                    out.push({ kind: "item", id: "sortSize", label: (sortField === "size" ? "✓ " : "    ") + "Size" });
+                    out.push({ kind: "item", id: "sortKind", label: (sortField === "kind" ? "✓ " : "    ") + "Kind" });
+                    out.push({ kind: "item", id: "sortTag", label: (sortField === "tag" ? "✓ " : "    ") + "Tag" });
+                }
+                return out;
             }
 
             function buildEntries(kind, ctx, apps, selPaths, curPath, clipPaths, sortField, prevOn, pathOn, hfsTool, actCat) {
@@ -5592,6 +5552,7 @@ Scope {
                 else if (id === "qaPdf") root.send({ op: "quickAction", action: "createPdf", paths: root.selectedPaths });
                 else if (id === "qaPng") root.send({ op: "quickAction", action: "toPng", paths: root.selectedPaths });
                 else if (id === "qaJpg") root.send({ op: "quickAction", action: "toJpg", paths: root.selectedPaths });
+                else if (id.indexOf("qaConvert:") === 0) root.send({ op: "quickAction", action: "convertTo:" + id.substring(10), paths: root.selectedPaths });
                 else if (id === "copyPath" && root.selectedPaths.length > 0) Quickshell.execDetached(["sh", "-c", "printf '%s' \"$1\" | wl-copy", "sh", root.selectedPaths.join("\n")]);
                 else if (id === "svcTerminal") { var td = (root.contextItem && root.contextItem.isDir) ? root.contextItem.path : root.currentPath; Quickshell.execDetached(["sh", "-c", "cd \"$1\" && (kitty || ghostty || alacritty || foot)", "sh", td]); }
                 else if (id === "svcSize" && root.selectedPaths.length > 0) root.send({ op: "quickAction", action: "folderSize", paths: root.selectedPaths });
@@ -5621,30 +5582,154 @@ Scope {
                 else if (id === "catReset") root.send({ op: "resetSidebar" });
             }
 
-            Rectangle {
-                anchors.fill: parent
-                radius: 14
-                color: root.darkMode ? Qt.rgba(0.14, 0.14, 0.16, 0.78) : Qt.rgba(0.94, 0.94, 0.97, 0.84)
-                border.width: 1; border.color: root.darkMode ? Qt.rgba(1, 1, 1, 0.18) : Qt.rgba(0, 0, 0, 0.14)
-                focus: true
-                Keys.onEscapePressed: ctxPopup.closeAll()
+            readonly property int blurMargin: 64
 
-                GlassSlab {
-                    anchors.fill: parent; glass: true; shaderUrl: root.glassShaderUrl; dark: root.darkMode
-                    baseColor: root.darkMode ? "#252528" : "#F2F3F7"; cornerR: 14; thickness: 22
-                    strengthMul: 0.45; rim: 0.18; tint: root.darkMode ? 0.55 : 0.78; flatInner: 1
+            Canvas {
+                id: ctxBaseCv
+                anchors.fill: parent
+                onWidthChanged: requestPaint()
+                onHeightChanged: requestPaint()
+                Connections {
+                    target: root
+                    function onDarkModeChanged() { ctxBaseCv.requestPaint(); }
                 }
-                Rectangle {
-                    visible: root.darkMode; anchors.fill: parent; radius: 14
-                    gradient: Gradient {
-                        GradientStop { position: 0.0; color: Qt.rgba(56 / 255, 56 / 255, 62 / 255, 0.34) }
-                        GradientStop { position: 1.0; color: Qt.rgba(30 / 255, 30 / 255, 34 / 255, 0.38) }
+                Connections {
+                    target: ctxPopup
+                    function onVisibleChanged() { if (ctxPopup.visible) ctxBaseCv.requestPaint(); }
+                    function onActiveSubIdChanged() { ctxBaseCv.requestPaint(); }
+                }
+                onPaint: {
+                    var ctx = getContext("2d");
+                    ctx.reset();
+                    if (width < 2 || height < 2) return;
+                    GS.build(ctx, 1, 1, width - 2, height - 2, 16, 0, 0, 0, 0);
+                    ctx.fillStyle = root.darkMode ? "rgb(40,40,44)" : "rgb(232,232,237)";
+                    ctx.fill();
+                }
+            }
+
+            Item {
+                x: -ctxPopup.blurMargin
+                y: -ctxPopup.blurMargin
+                width: ctxPopup.width + 2 * ctxPopup.blurMargin
+                height: ctxPopup.height + 2 * ctxPopup.blurMargin
+
+                Shape {
+                    id: ctxGlassMask
+                    width: parent.width
+                    height: parent.height
+                    layer.enabled: true
+                    layer.samples: 4
+                    visible: false
+                    ShapePath {
+                        fillColor: "#000000"
+                        strokeColor: "transparent"
+                        strokeWidth: -1
+                        PathSvg { path: GS.svg(ctxPopup.blurMargin + 1, ctxPopup.blurMargin + 1, ctxPopup.width - 2, ctxPopup.height - 2, 16, 0, 0, 0, 0) }
                     }
                 }
 
+                ShaderEffectSource {
+                    id: ctxBackdropSrc
+                    sourceItem: windowFrame
+                    sourceRect: Qt.rect(
+                        ctxPopup.anchorX - ctxPopup.blurMargin,
+                        ctxPopup.anchorY - ctxPopup.blurMargin,
+                        ctxPopup.width + 2 * ctxPopup.blurMargin,
+                        ctxPopup.height + 2 * ctxPopup.blurMargin
+                    )
+                    live: ctxPopup.visible
+                    visible: false
+                }
+
+                MultiEffect {
+                    anchors.fill: parent
+                    source: ctxBackdropSrc
+                    autoPaddingEnabled: false
+                    blurEnabled: true
+                    blur: 0.85
+                    blurMax: 64
+                    saturation: 0.30
+                    brightness: root.darkMode ? -0.03 : 0.03
+                    maskEnabled: true
+                    maskSource: ctxGlassMask
+                }
+            }
+
+            Canvas {
+                id: ctxSkinCv
+                anchors.fill: parent
+                onWidthChanged: requestPaint()
+                onHeightChanged: requestPaint()
+                Connections {
+                    target: root
+                    function onDarkModeChanged() { ctxSkinCv.requestPaint(); }
+                }
+                Connections {
+                    target: ctxPopup
+                    function onVisibleChanged() { if (ctxPopup.visible) ctxSkinCv.requestPaint(); }
+                    function onActiveSubIdChanged() { ctxSkinCv.requestPaint(); }
+                }
+                onPaint: {
+                    var ctx = getContext("2d");
+                    ctx.reset();
+                    var W = width, H = height;
+                    if (W < 2 || H < 2) return;
+                    function outline() { GS.build(ctx, 1, 1, W - 2, H - 2, 16, 0, 0, 0, 0); }
+
+                    outline();
+                    ctx.lineWidth = 2;
+                    ctx.strokeStyle = root.darkMode ? "rgba(0,0,0,0.40)" : "rgba(0,0,0,0.13)";
+                    ctx.stroke();
+                    ctx.globalCompositeOperation = "destination-out";
+                    outline();
+                    ctx.fillStyle = "#000000";
+                    ctx.fill();
+                    ctx.globalCompositeOperation = "source-over";
+
+                    var g = ctx.createLinearGradient(0, 1, 0, H - 1);
+                    if (root.darkMode) {
+                        g.addColorStop(0, "rgba(56,56,62,0.50)");
+                        g.addColorStop(1, "rgba(30,30,34,0.58)");
+                    } else {
+                        g.addColorStop(0, "rgba(255,255,255,0.44)");
+                        g.addColorStop(1, "rgba(255,255,255,0.36)");
+                    }
+                    outline();
+                    ctx.fillStyle = g;
+                    ctx.fill();
+
+                    ctx.save();
+                    outline();
+                    ctx.clip();
+                    var rg = ctx.createLinearGradient(0, 1, 0, H - 1);
+                    if (root.darkMode) {
+                        rg.addColorStop(0.00, "rgba(255,255,255,0.30)");
+                        rg.addColorStop(0.30, "rgba(255,255,255,0.10)");
+                        rg.addColorStop(0.70, "rgba(255,255,255,0.08)");
+                        rg.addColorStop(1.00, "rgba(255,255,255,0.18)");
+                    } else {
+                        rg.addColorStop(0.00, "rgba(255,255,255,0.55)");
+                        rg.addColorStop(0.30, "rgba(255,255,255,0.18)");
+                        rg.addColorStop(0.70, "rgba(255,255,255,0.12)");
+                        rg.addColorStop(1.00, "rgba(255,255,255,0.22)");
+                    }
+                    outline();
+                    ctx.lineWidth = 2;
+                    ctx.strokeStyle = rg;
+                    ctx.stroke();
+                    ctx.restore();
+                }
+            }
+
+            Item {
+                anchors.fill: parent
+                focus: true
+                Keys.onEscapePressed: ctxPopup.closeAll()
+
                 Column {
                     id: ctxCol
-                    x: 6; y: 7; width: parent.width - 12
+                    x: 5; y: 5; width: parent.width - 10
                     Repeater {
                         model: ctxPopup.entries
                         delegate: Item {
@@ -5653,10 +5738,11 @@ Scope {
                             readonly property bool isSep: modelData.kind === "sep"
                             readonly property bool isTags: modelData.kind === "tags"
                             readonly property bool isSub: modelData.kind === "sub"
+                            readonly property bool isBack: modelData.kind === "back"
                             readonly property bool off: modelData.disabled === true
-                            readonly property bool hot: !isSep && !isTags && !off && (ctxRowMa.containsMouse || (isSub && ctxPopup.hoveredSubId === modelData.id))
+                            readonly property bool hot: !isSep && !isTags && !off && ctxRowMa.containsMouse
                             width: ctxCol.width
-                            height: isSep ? 11 : (isTags ? 32 : 26)
+                            height: isSep ? 11 : (isTags ? 30 : 24)
 
                             Rectangle {
                                 visible: ctxRow.isSep
@@ -5695,8 +5781,8 @@ Scope {
 
                             Rectangle {
                                 visible: ctxRow.hot
-                                anchors.fill: parent
-                                radius: 12
+                                x: 4; width: parent.width - 8; height: parent.height - 2; y: 1
+                                radius: 8
                                 color: root.accentBlue
                             }
 
@@ -5726,145 +5812,15 @@ Scope {
                                 visible: !ctxRow.isSep && !ctxRow.isTags
                                 enabled: !ctxRow.off
                                 hoverEnabled: true
-                                onEntered: {
-                                    if (ctxRow.isSub) {
-                                        ctxPopup.hoveredSubId = ctxRow.modelData.id;
-                                        var rPos = ctxRow.mapToItem(ctxPopup.contentItem, 0, 0);
-                                        ctxSubPopup.openSub(ctxRow.modelData.id, Math.round(rPos.x + ctxRow.width + 4), Math.round(rPos.y - 7));
-                                    } else {
-                                        ctxPopup.hoveredSubId = "";
-                                        ctxSubPopup.visible = false;
-                                    }
-                                }
                                 onClicked: {
-                                    if (ctxRow.isSub) {
-                                        ctxPopup.hoveredSubId = ctxRow.modelData.id;
-                                        var rPos = ctxRow.mapToItem(ctxPopup.contentItem, 0, 0);
-                                        ctxSubPopup.openSub(ctxRow.modelData.id, Math.round(rPos.x + ctxRow.width + 4), Math.round(rPos.y - 7));
+                                    if (ctxRow.isBack) {
+                                        ctxPopup.activeSubId = "";
+                                    } else if (ctxRow.isSub) {
+                                        ctxPopup.activeSubId = ctxRow.modelData.id;
                                     } else {
                                         ctxPopup.triggerAction(ctxRow.modelData);
                                     }
                                 }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        PopupWindow {
-            id: ctxSubPopup
-            anchor.window: ctxPopup
-            anchor.rect: Qt.rect(subX, subY, 1, 1)
-            anchor.edges: Edges.Top | Edges.Left
-            anchor.gravity: Edges.Bottom | Edges.Right
-            anchor.adjustment: PopupAdjustment.Flip | PopupAdjustment.Slide
-            color: "transparent"
-            visible: false
-
-            property int subX: 0
-            property int subY: 0
-            property string subId: ""
-            property var subEntries: buildSubEntries(subId, root.contextItem, root.contextApps, root.sortBy)
-
-            implicitWidth: 215
-            implicitHeight: ctxSubCol.implicitHeight + 14
-
-            function openSub(id, sx, sy) {
-                subId = id;
-                subX = sx;
-                subY = sy;
-                visible = true;
-            }
-
-            function buildSubEntries(id, ctx, apps, sortField) {
-                var out = [];
-                if (id === "openWith") {
-                    var list = (apps || []).slice(0, 8);
-                    for (var i = 0; i < list.length; i++) {
-                        out.push({ kind: "item", id: "openWithApp", label: list[i].name + (list[i].isDefault ? " (default)" : ""), app: list[i] });
-                    }
-                    if (list.length > 0) out.push({ kind: "sep" });
-                    out.push({ kind: "item", id: "openWithOther", label: "Other…" });
-                } else if (id === "quickActions") {
-                    var isImg = !!ctx && ctx.isImage;
-                    if (isImg) {
-                        out.push({ kind: "item", id: "qaRotateLeft", label: "Rotate Left" });
-                        out.push({ kind: "item", id: "qaRotateRight", label: "Rotate Right" });
-                        out.push({ kind: "item", id: "qaPdf", label: "Create PDF" });
-                        out.push({ kind: "item", id: "qaPng", label: "Convert to PNG" });
-                        out.push({ kind: "item", id: "qaJpg", label: "Convert to JPEG" });
-                        out.push({ kind: "sep" });
-                    }
-                    out.push({ kind: "item", id: "copyPath", label: "Copy Path" });
-                    out.push({ kind: "item", id: "compress", label: "Compress to ZIP" });
-                    if (!!ctx && !ctx.isDir) out.push({ kind: "item", id: "hashes", label: "Show Hashes" });
-                } else if (id === "services") {
-                    out.push({ kind: "item", id: "svcTerminal", label: "Open in Terminal" });
-                    out.push({ kind: "item", id: "copyPath", label: "Copy Path" });
-                    out.push({ kind: "item", id: "svcSize", label: "Calculate Size" });
-                    if (!!ctx && !ctx.isDir) out.push({ kind: "item", id: "svcExec", label: "Toggle Executable (+x)" });
-                } else if (id === "sortBy") {
-                    out.push({ kind: "item", id: "sortName", label: (sortField === "name" ? "✓ " : "    ") + "Name" });
-                    out.push({ kind: "item", id: "sortDate", label: (sortField === "date" ? "✓ " : "    ") + "Date Modified" });
-                    out.push({ kind: "item", id: "sortSize", label: (sortField === "size" ? "✓ " : "    ") + "Size" });
-                    out.push({ kind: "item", id: "sortKind", label: (sortField === "kind" ? "✓ " : "    ") + "Kind" });
-                    out.push({ kind: "item", id: "sortTag", label: (sortField === "tag" ? "✓ " : "    ") + "Tag" });
-                }
-                return out;
-            }
-
-            Rectangle {
-                anchors.fill: parent
-                radius: 14
-                color: root.darkMode ? Qt.rgba(0.14, 0.14, 0.16, 0.78) : Qt.rgba(0.94, 0.94, 0.97, 0.84)
-                border.width: 1; border.color: root.darkMode ? Qt.rgba(1, 1, 1, 0.18) : Qt.rgba(0, 0, 0, 0.14)
-                GlassSlab {
-                    anchors.fill: parent; glass: true; shaderUrl: root.glassShaderUrl; dark: root.darkMode
-                    baseColor: root.darkMode ? "#252528" : "#F2F3F7"; cornerR: 14; thickness: 22
-                    strengthMul: 0.45; rim: 0.18; tint: root.darkMode ? 0.55 : 0.78; flatInner: 1
-                }
-                Rectangle {
-                    visible: root.darkMode; anchors.fill: parent; radius: 14
-                    gradient: Gradient {
-                        GradientStop { position: 0.0; color: Qt.rgba(56 / 255, 56 / 255, 62 / 255, 0.34) }
-                        GradientStop { position: 1.0; color: Qt.rgba(30 / 255, 30 / 255, 34 / 255, 0.38) }
-                    }
-                }
-                Column {
-                    id: ctxSubCol
-                    x: 6; y: 7; width: parent.width - 12
-                    Repeater {
-                        model: ctxSubPopup.subEntries
-                        delegate: Item {
-                            id: subRow
-                            required property var modelData
-                            readonly property bool isSep: modelData.kind === "sep"
-                            readonly property bool hot: !isSep && subRowMa.containsMouse
-                            width: ctxSubCol.width
-                            height: isSep ? 11 : 26
-                            Rectangle {
-                                visible: subRow.isSep
-                                anchors.verticalCenter: parent.verticalCenter
-                                x: 8; width: parent.width - 16; height: 1
-                                color: root.darkMode ? Qt.rgba(1, 1, 1, 0.12) : Qt.rgba(0, 0, 0, 0.12)
-                            }
-                            Rectangle {
-                                visible: subRow.hot
-                                anchors.fill: parent; radius: 12; color: root.accentBlue
-                            }
-                            Text {
-                                visible: !subRow.isSep
-                                x: 12; width: parent.width - 24
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: subRow.modelData.label || ""
-                                color: subRow.hot ? "white" : root.textPrimary
-                                font.family: root.fam; font.pixelSize: 13; elide: Text.ElideRight
-                            }
-                            MouseArea {
-                                id: subRowMa
-                                anchors.fill: parent; visible: !subRow.isSep; hoverEnabled: true
-                                onClicked: ctxPopup.triggerAction(subRow.modelData)
                             }
                         }
                     }
