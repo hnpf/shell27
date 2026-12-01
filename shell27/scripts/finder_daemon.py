@@ -38,6 +38,28 @@ CONFIG_LOCK = threading.RLock()
 THUMB_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4)
 THUMB_INFLIGHT = set()
 PENDING_PASTES = {}
+UNDO_STACK = []
+REDO_STACK = []
+
+
+def _push_undo(entry):
+    UNDO_STACK.append(entry)
+    if len(UNDO_STACK) > 50:
+        del UNDO_STACK[:-50]
+    REDO_STACK.clear()
+
+
+def _migrate_meta_path(old_p, new_p):
+    meta = load_meta()
+    changed = False
+    if str(old_p) in meta.get("tags", {}):
+        meta["tags"][str(new_p)] = meta["tags"].pop(str(old_p))
+        changed = True
+    if str(old_p) in meta.get("folderColors", {}):
+        meta["folderColors"][str(new_p)] = meta["folderColors"].pop(str(old_p))
+        changed = True
+    if changed:
+        save_meta(meta)
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".ico", ".avif"}
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
@@ -1082,6 +1104,7 @@ def handle_mkdir(cmd):
         target = parent / f"{name} {i}"
         i += 1
     target.mkdir(parents=True, exist_ok=True)
+    _push_undo({"type": "created", "paths": [str(target)]})
     emit({"event": "mutated", "path": str(parent), "select": str(target)})
 
 
@@ -1101,6 +1124,7 @@ def handle_rename(cmd):
     if str(old_path) in meta.get("folderColors", {}):
         meta["folderColors"][str(new_path)] = meta["folderColors"].pop(str(old_path))
     save_meta(meta)
+    _push_undo({"type": "rename", "pairs": [(str(old_path), str(new_path))]})
     emit({"event": "mutated", "path": str(old_path.parent), "select": str(new_path)})
 
 
@@ -1113,6 +1137,7 @@ def handle_bulk_rename(cmd):
 
     meta = load_meta()
     renamed = []
+    rename_pairs = []
     parent_dirs = set()
 
     if mode == "template":
@@ -1150,6 +1175,7 @@ def handle_bulk_rename(cmd):
             if str(p) in meta.get("folderColors", {}):
                 meta["folderColors"][str(new_path)] = meta["folderColors"].pop(str(p))
             renamed.append(str(new_path))
+            rename_pairs.append((str(p), str(new_path)))
             parent_dirs.add(str(p.parent))
 
     elif mode == "findReplace":
@@ -1196,10 +1222,12 @@ def handle_bulk_rename(cmd):
             if str(p) in meta.get("folderColors", {}):
                 meta["folderColors"][str(new_path)] = meta["folderColors"].pop(str(p))
             renamed.append(str(new_path))
+            rename_pairs.append((str(p), str(new_path)))
             parent_dirs.add(str(p.parent))
 
     if renamed:
         save_meta(meta)
+        _push_undo({"type": "rename", "pairs": rename_pairs})
     for d in parent_dirs:
         emit({"event": "mutated", "path": d})
 
@@ -1208,6 +1236,7 @@ def handle_duplicate(cmd):
     paths = cmd.get("paths") or ([cmd.get("path", "")] if cmd.get("path") else [])
     last_dst = ""
     parent = ""
+    created = []
     for ps in paths:
         src = Path(ps)
         if not src.exists():
@@ -1224,6 +1253,9 @@ def handle_duplicate(cmd):
         else:
             shutil.copy2(src, dst)
         last_dst = str(dst)
+        created.append(last_dst)
+    if created:
+        _push_undo({"type": "created", "paths": created})
     if parent:
         emit({"event": "mutated", "path": parent, "select": last_dst})
 
@@ -1232,6 +1264,7 @@ def handle_make_alias(cmd):
     paths = cmd.get("paths") or ([cmd.get("path", "")] if cmd.get("path") else [])
     last_dst = ""
     parent = ""
+    created = []
     for ps in paths:
         src = Path(ps)
         if not src.exists():
@@ -1245,25 +1278,68 @@ def handle_make_alias(cmd):
             i += 1
         os.symlink(str(src), str(dst))
         last_dst = str(dst)
+        created.append(last_dst)
+    if created:
+        _push_undo({"type": "created", "paths": created})
     if parent:
         emit({"event": "mutated", "path": parent, "select": last_dst})
+
+
+def _trash_one_recorded(ps):
+    p = Path(ps)
+    if not p.exists() and not p.is_symlink():
+        return None
+    before = set(TRASH_INFO.glob("*.trashinfo")) if TRASH_INFO.is_dir() else set()
+    res = subprocess.run(["gio", "trash", ps], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if res.returncode != 0 and (p.exists() or p.is_symlink()):
+        TRASH_FILES.mkdir(parents=True, exist_ok=True)
+        TRASH_INFO.mkdir(parents=True, exist_ok=True)
+        dst = TRASH_FILES / p.name
+        if dst.exists() or dst.is_symlink():
+            dst = TRASH_FILES / f"{p.stem}-{int(time.time())}{p.suffix}"
+        shutil.move(ps, str(dst))
+        info_path = TRASH_INFO / f"{dst.name}.trashinfo"
+        info_path.write_text(f"[Trash Info]\nPath={ps}\nDeletionDate={time.strftime('%Y-%m-%dT%H:%M:%S')}\n", encoding="utf-8")
+        return {"orig": ps, "trashed": str(dst), "info": str(info_path)}
+    after = set(TRASH_INFO.glob("*.trashinfo")) if TRASH_INFO.is_dir() else set()
+    created_infos = sorted(after - before, key=lambda x: x.stat().st_mtime if x.exists() else 0, reverse=True)
+    for info_path in created_infos:
+        trashed_file = TRASH_FILES / info_path.stem
+        if trashed_file.exists() or trashed_file.is_symlink():
+            return {"orig": ps, "trashed": str(trashed_file), "info": str(info_path)}
+    return {"orig": ps, "trashed": "", "info": ""}
+
+
+def _restore_one_recorded(rec):
+    trashed = Path(rec.get("trashed", "")) if rec.get("trashed") else None
+    orig = Path(rec.get("orig", "")) if rec.get("orig") else None
+    info = Path(rec.get("info", "")) if rec.get("info") else None
+    if not orig or not trashed or (not trashed.exists() and not trashed.is_symlink()):
+        return False
+    orig.parent.mkdir(parents=True, exist_ok=True)
+    dst = orig
+    if dst.exists() or dst.is_symlink():
+        dst = _unique_paste_path(orig)
+    shutil.move(str(trashed), str(dst))
+    if info and info.is_file():
+        info.unlink(missing_ok=True)
+    return str(dst)
 
 
 def handle_trash(cmd):
     paths = cmd.get("paths", [])
     parent = ""
+    trashed = []
     for ps in paths:
         p = Path(ps)
-        if not p.exists():
+        if not p.exists() and not p.is_symlink():
             continue
         parent = str(p.parent)
-        res = subprocess.run(["gio", "trash", ps], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if res.returncode != 0 and p.exists():
-            TRASH_FILES.mkdir(parents=True, exist_ok=True)
-            dst = TRASH_FILES / p.name
-            if dst.exists():
-                dst = TRASH_FILES / f"{p.stem}-{int(time.time())}{p.suffix}"
-            shutil.move(ps, str(dst))
+        rec = _trash_one_recorded(ps)
+        if rec:
+            trashed.append(rec)
+    if trashed:
+        _push_undo({"type": "trash", "items": trashed})
     emit({"event": "mutated", "path": parent})
 
 
@@ -1674,6 +1750,8 @@ def _finish_paste(transfer_id, state):
         except Exception:
             pass
         emit({"event": "clipboardCleared"})
+    if state.get("recorded"):
+        _push_undo({"type": "paste", "items": state["recorded"]})
     emit({"event": "mutated", "path": str(state["dest"])})
     for parent in state["sourceParents"]:
         if parent != str(state["dest"]):
@@ -1703,6 +1781,8 @@ def _apply_paste_choice(state, task, choice, new_name=""):
         else:
             dst = _unique_paste_path(dst)
     _copy_or_move_paste(src, dst, mode)
+    if choice != "replace":
+        state["recorded"].append({"op": mode, "src": str(src), "dst": str(dst)})
 
 
 def _advance_paste(transfer_id):
@@ -1725,6 +1805,7 @@ def _advance_paste(transfer_id):
         state["sourceParents"].add(str(src.parent))
         if not dst.exists() and not dst.is_symlink():
             _copy_or_move_paste(src, dst, state["mode"])
+            state["recorded"].append({"op": state["mode"], "src": str(src), "dst": str(dst)})
             continue
         choice = state.get("applyAll")
         if choice:
@@ -1770,6 +1851,7 @@ def handle_paste(cmd):
         "tasks": tasks,
         "sourceParents": set(),
         "applyAll": None,
+        "recorded": [],
     }
     _advance_paste(transfer_id)
 
@@ -2454,6 +2536,125 @@ def handle_delete_permanently(cmd):
     emit({"event": "mutated", "path": parent or "finder://trash"})
 
 
+def handle_undo(_cmd):
+    if not UNDO_STACK:
+        return
+    entry = UNDO_STACK.pop()
+    kind = entry.get("type")
+    parents = set()
+    select_path = ""
+    if kind == "created":
+        trashed = []
+        for ps in reversed(entry.get("paths", [])):
+            p = Path(ps)
+            if p.exists() or p.is_symlink():
+                parents.add(str(p.parent))
+                rec = _trash_one_recorded(ps)
+                if rec:
+                    trashed.append(rec)
+        entry["trashed"] = list(reversed(trashed))
+        REDO_STACK.append(entry)
+    elif kind == "rename":
+        for old_str, new_str in reversed(entry.get("pairs", [])):
+            old_p, new_p = Path(old_str), Path(new_str)
+            if (new_p.exists() or new_p.is_symlink()) and not old_p.exists() and not old_p.is_symlink():
+                new_p.rename(old_p)
+                _migrate_meta_path(new_p, old_p)
+                parents.add(str(old_p.parent))
+                select_path = str(old_p)
+        REDO_STACK.append(entry)
+    elif kind == "trash":
+        restored = []
+        for rec in reversed(entry.get("items", [])):
+            dst = _restore_one_recorded(rec)
+            if dst:
+                restored.append(dst)
+                parents.add(str(Path(dst).parent))
+                select_path = dst
+        entry["restored"] = list(reversed(restored))
+        REDO_STACK.append(entry)
+    elif kind == "paste":
+        for item in reversed(entry.get("items", [])):
+            op = item.get("op")
+            src, dst = Path(item.get("src", "")), Path(item.get("dst", ""))
+            if op == "move":
+                if (dst.exists() or dst.is_symlink()) and not src.exists() and not src.is_symlink():
+                    src.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(dst), str(src))
+                    _migrate_meta_path(dst, src)
+                    parents.add(str(src.parent))
+                    parents.add(str(dst.parent))
+                    select_path = str(src)
+            elif op == "copy":
+                if dst.exists() or dst.is_symlink():
+                    parents.add(str(dst.parent))
+                    rec = _trash_one_recorded(str(dst))
+                    if rec:
+                        item["trashed"] = rec
+        REDO_STACK.append(entry)
+    for d in parents:
+        emit({"event": "mutated", "path": d, "select": select_path})
+
+
+def handle_redo(_cmd):
+    if not REDO_STACK:
+        return
+    entry = REDO_STACK.pop()
+    kind = entry.get("type")
+    parents = set()
+    select_path = ""
+    if kind == "created":
+        for rec in entry.get("trashed", []):
+            dst = _restore_one_recorded(rec)
+            if dst:
+                parents.add(str(Path(dst).parent))
+                select_path = dst
+        UNDO_STACK.append(entry)
+    elif kind == "rename":
+        for old_str, new_str in entry.get("pairs", []):
+            old_p, new_p = Path(old_str), Path(new_str)
+            if (old_p.exists() or old_p.is_symlink()) and not new_p.exists() and not new_p.is_symlink():
+                old_p.rename(new_p)
+                _migrate_meta_path(old_p, new_p)
+                parents.add(str(new_p.parent))
+                select_path = str(new_p)
+        UNDO_STACK.append(entry)
+    elif kind == "trash":
+        trashed = []
+        for ps in entry.get("restored", []):
+            p = Path(ps)
+            if p.exists() or p.is_symlink():
+                parents.add(str(p.parent))
+                rec = _trash_one_recorded(ps)
+                if rec:
+                    trashed.append(rec)
+        if trashed:
+            entry["items"] = trashed
+        UNDO_STACK.append(entry)
+    elif kind == "paste":
+        for item in entry.get("items", []):
+            op = item.get("op")
+            src, dst = Path(item.get("src", "")), Path(item.get("dst", ""))
+            if op == "move":
+                if (src.exists() or src.is_symlink()) and not dst.exists() and not dst.is_symlink():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(src), str(dst))
+                    _migrate_meta_path(src, dst)
+                    parents.add(str(src.parent))
+                    parents.add(str(dst.parent))
+                    select_path = str(dst)
+            elif op == "copy":
+                rec = item.get("trashed")
+                if rec:
+                    restored = _restore_one_recorded(rec)
+                    if restored:
+                        parents.add(str(Path(restored).parent))
+                        select_path = restored
+        UNDO_STACK.append(entry)
+    for d in parents:
+        emit({"event": "mutated", "path": d, "select": select_path})
+
+
 def main():
     bg_threads = []
     def run_bg(fn, c):
@@ -2563,6 +2764,10 @@ def main():
                 handle_set_default_file_manager(cmd)
             elif op == "pickerResult":
                 handle_picker_result(cmd)
+            elif op == "undo":
+                handle_undo(cmd)
+            elif op == "redo":
+                handle_redo(cmd)
         except Exception as e:
             emit({"event": "error", "message": str(e)})
     for t in bg_threads:

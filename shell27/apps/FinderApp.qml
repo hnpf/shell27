@@ -85,7 +85,7 @@ Scope {
     property bool searchExpanded: false
     property real iconScale: 80      // 44 .. 128
     property real targetIconScale: 80
-    Behavior on iconScale { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+    Behavior on iconScale { enabled: root.configLoaded; NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
     readonly property var iconScaleSteps: [56, 80, 112]
 
     // Navigation & tabs
@@ -1302,7 +1302,11 @@ Scope {
             if (c.showStatusBar !== undefined) showStatusBar = !!c.showStatusBar;
             if (c.showPreview !== undefined) showPreview = !!c.showPreview;
             if (c.showTabBar !== undefined) showTabBar = !!c.showTabBar;
-            if (c.iconScale !== undefined) iconScale = Number(c.iconScale);
+            if (c.iconScale !== undefined) {
+                var loadedScale = Math.max(44, Math.min(128, Number(c.iconScale) || 80));
+                targetIconScale = loadedScale;
+                iconScale = loadedScale;
+            }
             if (c.sidebarCollapsed !== undefined && win.width >= 820) sidebarCollapsed = !!c.sidebarCollapsed;
 
             if (initialPath === "") {
@@ -1357,7 +1361,7 @@ Scope {
                 showPreview: showPreview,
                 showTabBar: showTabBar,
                 sidebarCollapsed: win.width >= 820 ? sidebarCollapsed : false,
-                iconScale: iconScale,
+                iconScale: targetIconScale,
                 lastPath: currentPath,
                 lastTabs: tabSnapshots,
                 activeTabIndex: activeTabIndex
@@ -1374,7 +1378,7 @@ Scope {
     onShowPreviewChanged: scheduleSaveConfig()
     onShowTabBarChanged: scheduleSaveConfig()
     onSidebarCollapsedChanged: scheduleSaveConfig()
-    onIconScaleChanged: scheduleSaveConfig()
+    onTargetIconScaleChanged: scheduleSaveConfig()
     onCurrentPathChanged: scheduleSaveConfig()
     onTabsChanged: { syncTabBarModel(); scheduleSaveConfig(); }
     onActiveTabIndexChanged: scheduleSaveConfig()
@@ -1507,6 +1511,9 @@ Scope {
         Shortcut { sequence: "Ctrl+Shift+C"; context: Qt.WindowShortcut; onActivated: { var p = root.selectedPaths.length > 0 ? root.selectedPaths.join("\n") : root.currentPath; Quickshell.execDetached(["sh", "-c", "printf '%s' \"$1\" | wl-copy", "sh", p]); } }
         Shortcut { sequence: "Ctrl+X"; context: Qt.WindowShortcut; enabled: !win.textInputFocused; onActivated: root.copySelection("move") }
         Shortcut { sequence: "Ctrl+V"; context: Qt.WindowShortcut; enabled: !win.textInputFocused; onActivated: root.pasteInto(root.currentPath) }
+        Shortcut { sequence: "Ctrl+Z"; context: Qt.WindowShortcut; enabled: !win.textInputFocused; onActivated: root.send({ op: "undo" }) }
+        Shortcut { sequence: "Ctrl+Shift+Z"; context: Qt.WindowShortcut; enabled: !win.textInputFocused; onActivated: root.send({ op: "redo" }) }
+        Shortcut { sequence: "Ctrl+Y"; context: Qt.WindowShortcut; enabled: !win.textInputFocused; onActivated: root.send({ op: "redo" }) }
         Shortcut { sequence: "Ctrl+D"; context: Qt.WindowShortcut; onActivated: if (root.primarySelectedItem()) root.send({ op: "duplicate", path: root.primarySelectedItem().path }) }
         Shortcut { sequence: "Ctrl+E"; context: Qt.WindowShortcut; onActivated: { var p = root.primarySelectedItem(); if (p && root.isArchiveName(p.name)) root.send({ op: "extract", path: p.path }); } }
         Shortcut { sequence: "Ctrl+K"; context: Qt.WindowShortcut; onActivated: if (root.selectedPaths.length > 0) root.openCompressFor(root.selectedPaths) }
@@ -2905,6 +2912,10 @@ Scope {
                             cellHeight: root.iconScale + 60
                             model: iconGridModel
                             z: 3
+                            onCellWidthChanged: Qt.callLater(forceLayout)
+                            onCellHeightChanged: Qt.callLater(forceLayout)
+                            onCountChanged: Qt.callLater(forceLayout)
+                            onVisibleChanged: if (visible) Qt.callLater(forceLayout)
                             add: Transition {
                                 ParallelAnimation {
                                     NumberAnimation { property: "opacity"; from: 0; to: 1; duration: 180; easing.type: Easing.OutCubic }
