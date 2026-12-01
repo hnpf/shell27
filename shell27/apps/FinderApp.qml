@@ -1062,8 +1062,9 @@ Scope {
                     delta = Math.max(2, ((localY - (f.height - zone)) / zone) * 11);
                 }
                 if (delta === 0) return false;
-                var maxY = Math.max(0, f.contentHeight - f.height);
-                var nextY = Math.max(0, Math.min(maxY, f.contentY + delta));
+                var minY = f.originY || 0;
+                var maxY = minY + Math.max(0, f.contentHeight - f.height);
+                var nextY = Math.max(minY, Math.min(maxY, f.contentY + delta));
                 if (Math.abs(nextY - f.contentY) < 0.1) return false;
                 if (stopAnim) {
                     iconScrollAnim.stop();
@@ -1164,14 +1165,13 @@ Scope {
         var ry = rubberBandRect.y + iconGrid.contentY;
         var rw = rubberBandRect.width;
         var rh = rubberBandRect.height;
-        var headerH = iconGrid.headerItem ? iconGrid.headerItem.height : 0;
         var cols = Math.max(1, Math.floor(iconGrid.width / iconGrid.cellWidth));
         var newSel = [];
         for (var i = 0; i < items.length; i++) {
             var col = i % cols;
             var row = Math.floor(i / cols);
             var cx = col * iconGrid.cellWidth;
-            var cy = headerH + row * iconGrid.cellHeight;
+            var cy = row * iconGrid.cellHeight;
             var cw = iconGrid.cellWidth;
             var ch = iconGrid.cellHeight;
             if (rx < cx + cw && rx + rw > cx && ry < cy + ch && ry + rh > cy) {
@@ -3151,10 +3151,11 @@ Scope {
                                         }
                                         wheel.accepted = true;
                                     } else {
-                                        var maxY = Math.max(0, iconGrid.contentHeight - iconGrid.height);
+                                        var minY = iconGrid.originY || 0;
+                                        var maxY = minY + Math.max(0, iconGrid.contentHeight - iconGrid.height);
                                         var scrollStep = wheel.angleDelta.y * 1.9;
                                         var base = iconScrollAnim.running ? iconGrid.targetScrollY : iconGrid.contentY;
-                                        iconGrid.targetScrollY = Math.max(0, Math.min(maxY, base - scrollStep));
+                                        iconGrid.targetScrollY = Math.max(minY, Math.min(maxY, base - scrollStep));
                                         iconScrollAnim.stop();
                                         iconScrollAnim.from = iconGrid.contentY;
                                         iconScrollAnim.to = iconGrid.targetScrollY;
