@@ -490,9 +490,6 @@ Scope {
         }
     }
     property int iconSize: 52
-    property int pendingIconSize: 52
-    property int previewIconSize: 52
-    property bool sizeAdjusting: false
     property real magnification: 1.7     // peak icon scale
     property int spacing: 6
     property int hPad: 10
@@ -3214,19 +3211,19 @@ Scope {
         Component {
             id: paneDock
             Column {
+                id: dockPaneCol
                 spacing: 10
-                Component.onCompleted: {
-                    root.pendingIconSize = root.iconSize;
-                    root.previewIconSize = root.iconSize;
-                }
+                property int livePreviewSize: root.iconSize
                 Connections {
                     target: root
                     function onIconSizeChanged() {
-                        if (!sizeSlider.pressed) {
-                            root.pendingIconSize = root.iconSize;
-                            root.previewIconSize = root.iconSize;
-                        }
+                        if (!sizeSlider.pressed) dockPaneCol.livePreviewSize = root.iconSize;
                     }
+                }
+                Timer {
+                    id: iconSizeApplyTimer
+                    interval: 120
+                    onTriggered: root.iconSize = dockPaneCol.livePreviewSize
                 }
 
                 // live preview
@@ -3257,7 +3254,7 @@ Scope {
                     readonly property real rowUnits: {
                         var count = apps.length;
                         var mid = Math.min(2, count - 1);
-                        var units = count + Math.max(0, count - 1) * root.spacing / Math.max(1, root.previewIconSize);
+                        var units = count + Math.max(0, count - 1) * root.spacing / Math.max(1, dockPaneCol.livePreviewSize);
                         if (root.magnificationEnabled) {
                             for (var i = 0; i < count; i++) {
                                 var d = Math.abs(i - mid);
@@ -3267,10 +3264,10 @@ Scope {
                         }
                         return Math.max(1, units);
                     }
-                    readonly property real base: Math.min(root.previewIconSize * 0.45, 50,
+                    readonly property real base: Math.min(dockPaneCol.livePreviewSize * 0.45, 50,
                         Math.max(24, (width - 32) / rowUnits))
-                    readonly property real previewUnit: base / Math.max(1, root.previewIconSize)
-                    readonly property real previewSpacing: root.spacing * base / Math.max(1, root.previewIconSize)
+                    readonly property real previewUnit: base / Math.max(1, dockPaneCol.livePreviewSize)
+                    readonly property real previewSpacing: root.spacing * base / Math.max(1, dockPaneCol.livePreviewSize)
                     readonly property real blurPad: 24
                     Rectangle {
                         anchors.fill: parent
@@ -3415,16 +3412,16 @@ Scope {
                             t: pal
                             glass: false
                             from: 32; to: 128; stepSize: 1
-                            value: root.pendingIconSize
+                            value: dockPaneCol.livePreviewSize
                             leftLabel: I18n.tr("Small"); rightLabel: I18n.tr("Large")
                             resetValue: 52
-                            onMoved: v => root.pendingIconSize = Math.round(v)
-                            onPressedChanged: root.sizeAdjusting = pressed
+                            onMoved: v => {
+                                dockPaneCol.livePreviewSize = Math.round(v);
+                                iconSizeApplyTimer.restart();
+                            }
                             onReleased: {
-                                root.iconSize = root.pendingIconSize;
-                                root.previewIconSize = root.pendingIconSize;
-                                root.sizeAdjusting = false;
-                                saveTimer.restart();
+                                iconSizeApplyTimer.stop();
+                                root.iconSize = dockPaneCol.livePreviewSize;
                             }
                         }
                     }
@@ -6596,6 +6593,14 @@ Scope {
     readonly property real magRadius: (iconSize + spacing) * 2.6
     readonly property int menuRoom: 300
     readonly property int windowHeight: Math.ceil(margin + bgHeight + iconSize * (effMag - 1) + 72 + menuRoom)
+    readonly property int maxWindowHeight: Math.ceil(40 + (128 + topPad + bottomPad) + 128 * 1.5 + 72 + menuRoom)
+    property int settledExclusiveZone: hideMode === "never" ? bgHeight + margin : 0
+    readonly property int targetExclusiveZone: hideMode === "never" ? bgHeight + margin : 0
+    onTargetExclusiveZoneChanged: {
+        if (!settingsReady) settledExclusiveZone = targetExclusiveZone;
+        else ezTimer.restart();
+    }
+    Timer { id: ezTimer; interval: 250; onTriggered: root.settledExclusiveZone = root.targetExclusiveZone }
     readonly property string configDir: Quickshell.env("HOME") + "/.config/macdock"
 
     property var items: []
@@ -6680,7 +6685,7 @@ Scope {
         showTrash, showLabels, showIndicators, bounceOnLaunch, showThumbs, windowCapture, glassLive, iconTint, iconTintColor, iconTintStrength, iconTile, iconRim, iconEdge, iconScale, iconShape, iconCorner, showRunningApps, screenTimeEnabled].join("|")
     property bool settingsReady: false
     property string lastPrefsPane: "menubar"
-    onSettingsSigChanged: if (settingsReady && !sizeAdjusting) saveTimer.restart()
+    onSettingsSigChanged: if (settingsReady) saveTimer.restart()
     onShowTrashChanged: { rebuild(); if (showTrash) trashCheck(); }
     onShowThumbsChanged: rebuild()
     onWindowCaptureChanged: rebuild()
@@ -7533,11 +7538,11 @@ Scope {
                 && (root.monitor === "" || modelData.name === root.monitor)
 
             anchors { left: true; right: true; bottom: true }
-            implicitHeight: Math.min(modelData.height, root.windowHeight)
+            implicitHeight: Math.min(modelData.height, Math.max(root.windowHeight, root.maxWindowHeight))
             color: "transparent"
 
             exclusionMode: ExclusionMode.Normal
-            exclusiveZone: root.hideMode === "never" ? root.bgHeight + root.margin : 0
+            exclusiveZone: root.settledExclusiveZone
 
             WlrLayershell.namespace: "macdock"
             WlrLayershell.layer: WlrLayer.Top
@@ -7948,7 +7953,7 @@ Scope {
                 }
 
                 readonly property bool tucked: wantsHide && !revealed && !menuOpen && !dragging && !tearing
-                readonly property real refLeft: (width - root.totalW0) / 2
+                readonly property real refLeft: dock.scrolling ? (dock.x + root.hPad - dock.clampedScrollX) : (width - root.totalW0) / 2
                 readonly property real activeTop: height - root.margin - root.bgHeight
                                                   - root.iconSize * (root.effMag - 1) - 12
                 readonly property bool active: dragging || (hh.hovered && !tucked && (hh.point.position.y > activeTop || (menuOpen && hh.point.position.y > menu.y)))
@@ -8184,7 +8189,7 @@ Scope {
                     id: maskItem
                     // The input region only changes in 64 px steps while the Dock breathes under magnification (it used to follow dock.width
                     // exactly: a new Wayland input region every frame of every pointer move). Always a superset of the Dock.
-                    readonly property real maskW: hh.hovered ? Math.min(ui.width, Math.ceil((dock.width + 8) / 64) * 64) : dock.width
+                    readonly property real maskW: Math.min(ui.width, Math.ceil((dock.width + 8) / 64) * 64)
                     x: ui.menuOpen ? 0 : (ui.width - maskW) / 2
                     width: ui.menuOpen ? ui.width : maskW
                     y: !root.dockEnabled ? ui.height - 3 : (ui.menuOpen ? 0 : (ui.tucked ? ui.height - 3 : (hh.hovered ? ui.activeTop : dock.y)))
@@ -8193,7 +8198,15 @@ Scope {
 
                 Item {
                     id: dock
-                    width: row.width + root.hPad * 2
+                    readonly property real maxDockW: Math.max(200, Math.min(ui.width, 1920) - 40)
+                    readonly property real naturalWidth: row.width + root.hPad * 2
+                    readonly property bool scrolling: naturalWidth > maxDockW
+                    property real scrollX: 0
+                    readonly property real maxScroll: Math.max(0, row.width - (width - root.hPad * 2))
+                    readonly property real clampedScrollX: scrolling ? Math.max(0, Math.min(maxScroll, scrollX)) : 0
+                    onScrollingChanged: if (!scrolling) scrollX = 0
+                    onMaxScrollChanged: if (scrollX > maxScroll) scrollX = maxScroll
+                    width: Math.min(naturalWidth, maxDockW)
                     height: root.bgHeight
                     anchors.horizontalCenter: parent.horizontalCenter
                           opacity: root.dockEnabled ? 1 : 0
@@ -8424,13 +8437,54 @@ Scope {
                         }
                     }
 
+                    WheelHandler {
+                        enabled: dock.scrolling
+                        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                        onWheel: event => {
+                            var dx = event.pixelDelta.x !== 0 ? event.pixelDelta.x
+                                   : (event.pixelDelta.y !== 0 ? event.pixelDelta.y : 0);
+                            if (dx === 0) {
+                                var adx = event.angleDelta.x !== 0 ? event.angleDelta.x : event.angleDelta.y;
+                                dx = adx * 0.45;
+                            }
+                            dock.scrollX = Math.max(0, Math.min(dock.maxScroll, dock.scrollX - dx));
+                            event.accepted = true;
+                        }
+                    }
+
+                    MouseArea {
+                        id: dockScrollMa
+                        anchors.fill: parent
+                        enabled: dock.scrolling
+                        acceptedButtons: Qt.LeftButton
+                        property real pressX: 0
+                        property real startScrollX: 0
+                        onPressed: mouse => {
+                            pressX = mapToItem(ui, mouse.x, mouse.y).x;
+                            startScrollX = dock.clampedScrollX;
+                        }
+                        onPositionChanged: mouse => {
+                            if (!(pressedButtons & Qt.LeftButton)) return;
+                            var ax = mapToItem(ui, mouse.x, mouse.y).x;
+                            dock.scrollX = Math.max(0, Math.min(dock.maxScroll, startScrollX + (pressX - ax)));
+                        }
+                    }
+
+                    Item {
+                        id: rowViewport
+                        anchors.left: parent.left; anchors.right: parent.right
+                        anchors.leftMargin: root.hPad; anchors.rightMargin: root.hPad
+                        anchors.top: parent.top; anchors.topMargin: -Math.ceil(root.iconSize * (root.effMag - 1) + 120)
+                        anchors.bottom: parent.bottom; anchors.bottomMargin: -root.bottomPad
+                        clip: dock.scrolling
+
                     Row {
                         id: row
                         spacing: root.spacing
                         height: root.iconSize
-                        anchors.horizontalCenter: parent.horizontalCenter
+                        x: dock.scrolling ? -dock.clampedScrollX : Math.round((parent.width - width) / 2)
                         anchors.bottom: parent.bottom
-                        anchors.bottomMargin: root.bottomPad
+                        anchors.bottomMargin: root.bottomPad * 2
 
                         Repeater {
                             id: rep
@@ -8740,12 +8794,15 @@ Scope {
                                     hoverEnabled: true
                                     acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
                                     property real pressX: 0
-
                                     property real pressY: 0
+                                    property real scrollStart: 0
+                                    property bool scrollDragging: false
                                     onPressed: mouse => {
                                         if (mouse.button === Qt.LeftButton) {
                                             var pp = ma.mapToItem(ui, mouse.x, mouse.y);
                                             pressX = pp.x; pressY = pp.y;
+                                            scrollStart = dock.clampedScrollX;
+                                            scrollDragging = false;
                                         }
                                     }
                                     onPositionChanged: mouse => {
@@ -8753,10 +8810,15 @@ Scope {
                                         var ap = ma.mapToItem(ui, mouse.x, mouse.y);
                                         // pulled up out of the Dock → tear the icon off (any app icon, pinned or running)
                                         if (ui.tearing) { ui.tearX = ap.x; ui.tearY = ap.y; return; }
-                                        if (pressY - ap.y > 56 && (cell.modelData.kind === "app" || cell.modelData.kind === "win") && !cell.modelData.special) {
+                                        if (!scrollDragging && pressY - ap.y > 56 && (cell.modelData.kind === "app" || cell.modelData.kind === "win") && !cell.modelData.special) {
                                             var home = img.mapToItem(ui, img.width / 2, img.height / 2);
                                             ui.tearX = ap.x; ui.tearY = ap.y;
                                             ui.beginTear(cell.modelData, root.cellIconSrc(cell.modelData), home.x, home.y);
+                                            return;
+                                        }
+                                        if (dock.scrolling) {
+                                            if (!scrollDragging && Math.abs(ap.x - pressX) >= 6) scrollDragging = true;
+                                            if (scrollDragging) dock.scrollX = Math.max(0, Math.min(dock.maxScroll, scrollStart + (pressX - ap.x)));
                                             return;
                                         }
                                         if (!cell.canDrag) return;
@@ -8768,9 +8830,16 @@ Scope {
                                         if (cell.isDragged) ui.dragUpdate(ax);
                                     }
                                     onReleased: mouse => {
+                                        if (scrollDragging) {
+                                            scrollDragging = false;
+                                            ui.justDragged = true;
+                                            Qt.callLater(function () { ui.justDragged = false; });
+                                            return;
+                                        }
                                         if (ui.tearing) { ui.endTear(); return; }
                                         if (ui.dragging && cell.isDragged) ui.endDrag();
                                     }
+                                    onCanceled: scrollDragging = false
                                     onClicked: mouse => {
                                         if (ui.justDragged) return;
                                         if (mouse.button === Qt.RightButton) {
@@ -8804,7 +8873,113 @@ Scope {
                             }
                         }
                     }
+                    }
                 }
+
+                    // frosted blurred chevron pills on dock edges (visible on hover when scrollable content extends off-screen)
+                    Repeater {
+                        model: 2
+                        delegate: Item {
+                            id: edgeHint
+                            required property int index
+                            readonly property bool isLeft: index === 0
+                            readonly property bool activeHint: dock.scrolling && (hh.hovered || edgeMa.containsMouse)
+                                && (isLeft ? dock.clampedScrollX > 1 : dock.clampedScrollX < dock.maxScroll - 1)
+                            readonly property real pillR: width / 2
+                            z: 25
+                            visible: opacity > 0.01
+                            opacity: activeHint ? (edgeMa.containsMouse ? 1.0 : 0.88) : 0
+                            Behavior on opacity { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
+                            x: isLeft ? (dock.x + 6) : (dock.x + dock.width - width - 6)
+                            y: dock.y + (dock.height - height) / 2
+                            width: Math.max(20, Math.round(root.iconSize * 0.30))
+                            height: Math.max(30, Math.round(dock.height * 0.46))
+                            scale: edgeMa.containsMouse ? 1.06 : 1.0
+                            Behavior on scale { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+
+                            RectangularShadow {
+                                anchors.fill: parent
+                                radius: edgeHint.pillR
+                                blur: 16
+                                offset.y: 2
+                                color: Qt.rgba(0, 0, 0, root.dockDark ? 0.50 : 0.30)
+                            }
+                            ShaderEffectSource {
+                                id: edgeBlurSrc
+                                sourceItem: dock
+                                sourceRect: Qt.rect(edgeHint.x - dock.x, edgeHint.y - dock.y, edgeHint.width, edgeHint.height)
+                                live: edgeHint.visible
+                                visible: false
+                            }
+                            Rectangle {
+                                id: edgeMask
+                                anchors.fill: parent
+                                radius: edgeHint.pillR
+                                color: "white"
+                                visible: false
+                                layer.enabled: true
+                            }
+                            MultiEffect {
+                                anchors.fill: parent
+                                source: edgeBlurSrc
+                                blurEnabled: true
+                                blurMax: 32
+                                blur: 0.75
+                                autoPaddingEnabled: false
+                                maskEnabled: true
+                                maskSource: edgeMask
+                            }
+                            Rectangle {
+                                anchors.fill: parent
+                                radius: edgeHint.pillR
+                                color: root.dockDark ? Qt.rgba(0.14, 0.14, 0.16, edgeMa.pressed ? 0.62 : 0.46)
+                                                     : Qt.rgba(1, 1, 1, edgeMa.pressed ? 0.66 : 0.50)
+                                border.width: 1
+                                border.color: root.dockDark ? Qt.rgba(1, 1, 1, 0.24) : Qt.rgba(1, 1, 1, 0.65)
+                            }
+                            Canvas {
+                                id: edgeArrow
+                                anchors.centerIn: parent
+                                width: Math.max(8, Math.round(edgeHint.width * 0.48))
+                                height: Math.max(12, Math.round(width * 1.4))
+                                readonly property bool dark: root.dockDark
+                                onDarkChanged: requestPaint()
+                                onWidthChanged: requestPaint()
+                                onHeightChanged: requestPaint()
+                                onPaint: {
+                                    var ctx = getContext("2d");
+                                    ctx.reset();
+                                    ctx.strokeStyle = dark ? "rgba(255,255,255,0.92)" : "rgba(0,0,0,0.82)";
+                                    ctx.lineWidth = Math.max(1.6, width * 0.18);
+                                    ctx.lineCap = "round";
+                                    ctx.lineJoin = "round";
+                                    var p = ctx.lineWidth * 0.65;
+                                    var w = width, h = height;
+                                    ctx.beginPath();
+                                    if (edgeHint.isLeft) {
+                                        ctx.moveTo(w - p, p);
+                                        ctx.lineTo(p, h / 2);
+                                        ctx.lineTo(w - p, h - p);
+                                    } else {
+                                        ctx.moveTo(p, p);
+                                        ctx.lineTo(w - p, h / 2);
+                                        ctx.lineTo(p, h - p);
+                                    }
+                                    ctx.stroke();
+                                }
+                            }
+                            MouseArea {
+                                id: edgeMa
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    var step = (root.iconSize + root.spacing) * 3;
+                                    dock.scrollX = Math.max(0, Math.min(dock.maxScroll, dock.clampedScrollX + (edgeHint.isLeft ? -step : step)));
+                                }
+                            }
+                        }
+                    }
 
                 MouseArea {
                     anchors.fill: parent
