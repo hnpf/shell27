@@ -611,8 +611,7 @@ Scope {
         sh('sh ~/.config/quickshell/shell27-lock/lock-via-ipc.sh; sleep 0.5; systemctl suspend');
     }
     function logOut() {
-        sh('if command -v uwsm >/dev/null 2>&1 && uwsm check is-active >/dev/null 2>&1; then uwsm stop; '
-           + 'else hyprctl dispatch "hl.dsp.exit()" || hyprctl dispatch exit; fi');
+        sh('hyprctl dispatch "hl.dsp.exit()"')
     }
 
     // ═════════════ PALETTE ═════════════
