@@ -39,6 +39,8 @@ Scope {
         return result;
     }
     property var places: ({})               // "screen::name" → { x, y }
+    property bool useStacks: false
+    property string sortMode: "none"
     property var undoStack: []
     property var redoStack: []
     property var currentAction: null
@@ -529,7 +531,7 @@ Scope {
     function scan() {
         lsProc.running = false;
         lsProc.command = ["sh", "-c",
-            "mkdir -p \"$1\"; cd \"$1\" && find . -mindepth 1 -maxdepth 1 ! -name '.*' -printf '%Y\\t%y\\t%f\\n' 2>/dev/null | LC_ALL=C sort -t\"$(printf '\\t')\" -k1,1 -k3,3f | head -200", "sh", root.dir];
+            "mkdir -p \"$1\"; cd \"$1\" && find . -mindepth 1 -maxdepth 1 ! -name '.*' -printf '%Y\\t%y\\t%T@\\t%s\\t%f\\n' 2>/dev/null | LC_ALL=C sort -t\"$(printf '\\t')\" -k1,1 -k5,5f | head -200", "sh", root.dir];
         lsProc.running = true;
     }
     Process {
@@ -539,14 +541,59 @@ Scope {
                 var out = [], ls = text.split("\n");
                 for (var i = 0; i < ls.length; i++) {
                     var c = ls[i].split("\t");
-                    if (c.length < 3) continue;
-                    var name = c[2], isDir = c[0] === "d", isLink = c[1] === "l", isApp = /\.desktop$/i.test(name);
+                    if (c.length < 5) continue;
+                    var name = c[4], isDir = c[0] === "d", isLink = c[1] === "l", isApp = /\.desktop$/i.test(name);
+                    var mtime = parseFloat(c[2]) || 0, size = parseInt(c[3], 10) || 0;
                     var e = name.toLowerCase().split(".").pop();
                     out.push({ name: name, path: root.dir + "/" + name, isDir: isDir, isApp: isApp, isLink: isLink,
+                               mtime: mtime, size: size,
                                kind: isDir ? "Folder" : (["png", "jpg", "jpeg", "webp", "gif", "bmp", "avif"].indexOf(e) >= 0 ? "Image" : "File") });
                 }
                 root.items = out;
+                if (root.useStacks) root.arrangeDesktop("kind", false);
+                else if (root.sortMode !== "none") root.arrangeDesktop(root.sortMode, true);
             }
+        }
+    }
+    function sortDesktopList(list, mode) {
+        var rank = function (it) {
+            if (it.isTrash) return 9;
+            if (it.isDir) return 0;
+            if (it.isApp) return 1;
+            if (it.kind === "Image") return 2;
+            return 3;
+        };
+        return list.slice().sort(function (a, b) {
+            if (a.isTrash !== b.isTrash) return a.isTrash ? 1 : -1;
+            if (mode === "kind") {
+                var ra = rank(a), rb = rank(b);
+                if (ra !== rb) return ra - rb;
+            } else if (mode === "date") {
+                var dt = (b.mtime || 0) - (a.mtime || 0);
+                if (dt !== 0) return dt;
+            } else if (mode === "size") {
+                var ds = (b.size || 0) - (a.size || 0);
+                if (ds !== 0) return ds;
+            }
+            return String(a.name).localeCompare(String(b.name));
+        });
+    }
+    function arrangeDesktop(mode, keepSorted) {
+        if (keepSorted) sortMode = mode;
+        if (mode === "none") return;
+        var sorted = sortDesktopList(displayItems, mode);
+        for (var s = 0; s < Quickshell.screens.length; s++) {
+            var scr = Quickshell.screens[s];
+            var cells = availableGridCells(scr.name, scr.width, scr.height);
+            var byName = {};
+            for (var i = 0; i < sorted.length && i < cells.length; i++) byName[sorted[i].name] = cells[i];
+            setPlaces(scr.name, byName);
+        }
+    }
+    function cleanUpDesktop() {
+        for (var s = 0; s < Quickshell.screens.length; s++) {
+            var scr = Quickshell.screens[s];
+            setPlaces(scr.name, computeLayout(scr.name, scr.width, scr.height));
         }
     }
     FileView {
@@ -671,6 +718,10 @@ Scope {
                 try {
                     var ev = JSON.parse(line);
                     if (ev.event === "mutated") rescan.restart();
+                    else if (ev.event === "clipboard" && ev.paths && ev.paths.length > 0 && ev.dest) {
+                        root.finderSend({ op: "paste", mode: ev.mode === "move" ? "move" : "copy", sources: ev.paths, dest: ev.dest });
+                        rescan.restart();
+                    }
                     else if (ev.event === "pasteConflict") {
                         root.pasteConflict = ev;
                         root.pasteResolution = ev.mergeAllowed ? "merge" : "replace";
@@ -1104,8 +1155,23 @@ Scope {
                         }
                         if (it && it.widget) return [{ t: "Widget Settings\u2026", k: "widgets" }];
                         if (it && it.isTrash) return [{ t: "Open Trash\u2026", k: "openTrash" }, { t: "Get rid of this icon\u2026", k: "settings"}];
-                        if (!it) return [{ t: "New Folder", k: "newfolder" }, { t: "Add Folder to Desktop\u2026", k: "link" },
-                                         { t: "sep" }, { t: "Desktop Settings\u2026", k: "settings" }, { t: "Change Wallpaper\u2026", k: "wallpaper" }];
+                        if (!it) return [
+                            { t: "Ask Siri", k: "siri" },
+                            { t: "New Folder", k: "newfolder" },
+                            { t: "Paste Item", k: "paste" },
+                            { t: "sep" },
+                            { t: "Get Info", k: "desktopInfo" },
+                            { t: "Change Wallpaper\u2026", k: "wallpaper" },
+                            { t: "Edit Widgets\u2026", k: "editWidgets" },
+                            { t: "sep" },
+                            { t: (a.useStacks ? "\u2713 " : "") + "Use Stacks", k: "useStacks" },
+                            { t: "Sort By   \u203a", k: "sub:sortBy" },
+                            { t: "Clean Up", k: "cleanUp" },
+                            { t: "Clean Up By   \u203a", k: "sub:cleanUpBy" },
+                            { t: "Show View Options", k: "viewOptions" },
+                            { t: "sep" },
+                            { t: "Import from AirDrop", k: "airdropOpen" }
+                        ];
                         var name = it.isApp ? it.name.replace(/\.desktop$/i, "") : it.name;
                         var pinnedToDock = a.dock && a.dock.isDesktopItemPinned
                             ? a.dock.isDesktopItemPinned(it.path, it.isDir, it.isApp ? it.name : "") : false;
@@ -1127,6 +1193,21 @@ Scope {
                         ];
                     }
                     function buildSubmenu(id) {
+                        if (id === "sortBy") return [
+                            { t: "\u2039 Back", k: "back" },
+                            { t: (dctx.app.sortMode === "none" ? "\u2713 " : "") + "None", k: "sortBy:none" },
+                            { t: (dctx.app.sortMode === "name" ? "\u2713 " : "") + "Name", k: "sortBy:name" },
+                            { t: (dctx.app.sortMode === "kind" ? "\u2713 " : "") + "Kind", k: "sortBy:kind" },
+                            { t: (dctx.app.sortMode === "date" ? "\u2713 " : "") + "Date Modified", k: "sortBy:date" },
+                            { t: (dctx.app.sortMode === "size" ? "\u2713 " : "") + "Size", k: "sortBy:size" }
+                        ];
+                        if (id === "cleanUpBy") return [
+                            { t: "\u2039 Back", k: "back" },
+                            { t: "Name", k: "cleanUpBy:name" },
+                            { t: "Kind", k: "cleanUpBy:kind" },
+                            { t: "Date Modified", k: "cleanUpBy:date" },
+                            { t: "Size", k: "cleanUpBy:size" }
+                        ];
                         if (id === "airdrop") return [{ t: "\u2039 Back", k: "back" },
                             { t: "Open AirDrop", k: "airdropOpen" }, { t: "Share Selected Items", k: "airdrop" }];
                         if (id === "quick") return [{ t: "\u2039 Back", k: "back" },
@@ -1218,8 +1299,23 @@ Scope {
                         else if (k === "copy") a.finderSend({ op: "clipboardSet", paths: sel.map(function (s2) { return s2.path; }), mode: "copy" });
                         else if (k === "share" && a.hub && a.hub.airdrop && a.hub.airdrop.stagePaths) a.hub.airdrop.stagePaths(sel.map(function (s2) { return s2.path; }));
                         else if (k === "trash" && it) a.trashMany(sel.filter(function (s) { return !s.isTrash; }).map(function (s) { return s.path; }));
+                        else if (k === "siri" && a.hub && a.hub.toggleSiri) a.hub.toggleSiri();
                         else if (k === "newfolder") a.newFolder();
+                        else if (k === "paste") a.finderSend({ op: "clipboardGet", dest: a.dir });
+                        else if (k === "desktopInfo") previewSheet.begin({ name: "Desktop", path: a.dir, isDir: true, isApp: false, kind: "Folder" }, true);
                         else if (k === "wallpaper" && a.dock) a.dock.openPrefs("wallpaper");
+                        else if (k === "editWidgets") {
+                            if (a.hub && a.hub.widgets) a.hub.widgets.editing = true;
+                            else if (a.dock) a.dock.openPrefs("widgets");
+                        }
+                        else if (k === "useStacks") {
+                            a.useStacks = !a.useStacks;
+                            if (a.useStacks) a.arrangeDesktop("kind", false);
+                        }
+                        else if (k.indexOf("sortBy:") === 0) a.arrangeDesktop(k.substring(7), true);
+                        else if (k === "cleanUp") a.cleanUpDesktop();
+                        else if (k.indexOf("cleanUpBy:") === 0) a.arrangeDesktop(k.substring(10), false);
+                        else if (k === "viewOptions" && a.dock) a.dock.openPrefs("dock");
                         else if (k === "airdrop" && a.hub && a.hub.airdrop && a.hub.airdrop.stagePaths) a.hub.airdrop.stagePaths(sel.map(function (s2) { return s2.path; }));
                         else if (k === "airdropOpen" && a.hub && a.hub.airdrop && a.hub.airdrop.open) a.hub.airdrop.open();
                         else if (k.indexOf("launchWith:") === 0) {
