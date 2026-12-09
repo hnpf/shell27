@@ -15,18 +15,20 @@ Scope {
     property var hub: null
     readonly property var bar: hub ? hub.bar : null
     readonly property var dock: hub ? hub.dock : null
-    property bool darkMode: true
+    property string themeMode: "system" // "system" | "light" | "dark"
+    property bool systemDarkMode: true
+    readonly property bool darkMode: themeMode === "dark" ? true : (themeMode === "light" ? false : systemDarkMode)
     property bool themeSynced: false
     property bool configLoaded: false
 
     // ── Appearance sync: bar/dock (in-shell) -> macbar/macdock settings.json (instant + live) -> gsettings (fallback) ──
     Connections {
         target: root.bar
-        function onDarkModeChanged() { if (root.bar) { root.darkMode = root.bar.darkMode; root.themeSynced = true; } }
+        function onDarkModeChanged() { if (root.bar) { root.systemDarkMode = root.bar.darkMode; root.themeSynced = true; } }
     }
     Connections {
         target: root.dock
-        function onDarkModeChanged() { if (!root.bar && root.dock) { root.darkMode = root.dock.darkMode; root.themeSynced = true; } }
+        function onDarkModeChanged() { if (!root.bar && root.dock) { root.systemDarkMode = root.dock.darkMode; root.themeSynced = true; } }
     }
 
     FileView {
@@ -40,7 +42,7 @@ Scope {
             try {
                 var o = JSON.parse(text());
                 if (o.darkMode !== undefined) {
-                    root.darkMode = !!o.darkMode;
+                    root.systemDarkMode = !!o.darkMode;
                     root.themeSynced = true;
                 }
             } catch (e) {}
@@ -59,8 +61,8 @@ Scope {
             onRead: line => {
                 if (root.bar || root.dock) return;
                 var s = line.trim();
-                if (s.indexOf("prefer-light") >= 0) { root.darkMode = false; root.themeSynced = true; }
-                else if (s.indexOf("prefer-dark") >= 0) { root.darkMode = true; root.themeSynced = true; }
+                if (s.indexOf("prefer-light") >= 0) { root.systemDarkMode = false; root.themeSynced = true; }
+                else if (s.indexOf("prefer-dark") >= 0) { root.systemDarkMode = true; root.themeSynced = true; }
             }
         }
     }
@@ -70,10 +72,10 @@ Scope {
     }
 
     // Also pick up bar/dock on first availability & refresh themed icons on switch
-    onBarChanged: if (bar) { darkMode = bar.darkMode; themeSynced = true; }
-    onDockChanged: if (!bar && dock) { darkMode = dock.darkMode; themeSynced = true; }
+    onBarChanged: if (bar) { systemDarkMode = bar.darkMode; themeSynced = true; }
+    onDockChanged: if (!bar && dock) { systemDarkMode = dock.darkMode; themeSynced = true; }
+    onThemeModeChanged: scheduleSaveConfig()
     onDarkModeChanged: {
-        scheduleSaveConfig();
         if (daemon.running && configLoaded) {
             send({ op: "sidebar", dark: darkMode });
             refreshCurrent(true);
@@ -1387,7 +1389,8 @@ Scope {
             errorToastTimer.restart();
         } else if (ev.event === "config") {
             var c = ev.config || {};
-            if (c.darkMode !== undefined && !root.themeSynced && !root.bar && !root.dock) darkMode = !!c.darkMode;
+            if (c.themeMode === "system" || c.themeMode === "light" || c.themeMode === "dark") themeMode = c.themeMode;
+            if (c.darkMode !== undefined && !root.themeSynced && !root.bar && !root.dock) systemDarkMode = !!c.darkMode;
             if (c.viewMode) viewMode = c.viewMode;
             if (c.sortBy) sortBy = c.sortBy;
             if (c.sortAsc !== undefined) sortAsc = !!c.sortAsc;
@@ -1447,7 +1450,8 @@ Scope {
             op: "saveConfig",
             config: {
                 viewMode: viewMode,
-                darkMode: darkMode,
+                themeMode: themeMode,
+                darkMode: systemDarkMode,
                 sortBy: sortBy,
                 sortAsc: sortAsc,
                 showHidden: showHidden,
@@ -2509,6 +2513,10 @@ Scope {
                                 FinderMenuItem { text: (root.showPathBar ? "✓ " : "    ") + "Show Path Bar"; dark: root.darkMode; fam: root.fam; onTriggered: root.showPathBar = !root.showPathBar }
                                 FinderMenuItem { text: (root.showStatusBar ? "✓ " : "    ") + "Show Status Bar"; dark: root.darkMode; fam: root.fam; onTriggered: root.showStatusBar = !root.showStatusBar }
                                 FinderMenuItem { text: (root.showPreview ? "✓ " : "    ") + "Show Preview"; dark: root.darkMode; fam: root.fam; onTriggered: root.showPreview = !root.showPreview }
+                                FinderMenuSep {}
+                                FinderMenuItem { text: (root.themeMode === "system" ? "✓ " : "    ") + "Appearance: Follow System"; dark: root.darkMode; fam: root.fam; onTriggered: root.themeMode = "system" }
+                                FinderMenuItem { text: (root.themeMode === "light" ? "✓ " : "    ") + "Appearance: Light"; dark: root.darkMode; fam: root.fam; onTriggered: root.themeMode = "light" }
+                                FinderMenuItem { text: (root.themeMode === "dark" ? "✓ " : "    ") + "Appearance: Dark"; dark: root.darkMode; fam: root.fam; onTriggered: root.themeMode = "dark" }
                             }
                         }
 
