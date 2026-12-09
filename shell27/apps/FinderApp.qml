@@ -1482,7 +1482,13 @@ Scope {
             pathBarField.forceActiveFocus();
             pathBarField.selectAll();
         }
-        readonly property bool textInputFocused: win.contentItem.activeFocus
+        readonly property bool textInputFocused: searchField.activeFocus || pathBarField.activeFocus
+            || pickerSaveField.activeFocus || qlTxt.activeFocus || giNameField.activeFocus
+            || catInputField.activeFocus || owSearchField.activeFocus || archivePwdField.activeFocus
+            || compressNameField.activeFocus || compressPwdField.activeFocus || moveDestField.activeFocus
+            || renameField.activeFocus || brTemplateField.activeFocus || brStartNumField.activeFocus
+            || brPaddingField.activeFocus || brFindField.activeFocus || brReplaceField.activeFocus
+            || goToField.activeFocus
 
         // Keyboard shortcuts (macOS Finder + standard Linux file manager)
         Shortcut { sequence: "Ctrl+W"; context: Qt.WindowShortcut; onActivated: root.closeTab(root.activeTabIndex) }
@@ -1556,9 +1562,10 @@ Scope {
             border.color: root.darkMode ? Qt.rgba(1, 1, 1, 0.24) : Qt.rgba(0, 0, 0, 0.14)
             clip: true
             focus: true
+            onActiveFocusChanged: if (activeFocus) root.send({ op: "clipboardGet" })
 
             Keys.onPressed: event => {
-                if (searchField.activeFocus) return;
+                if (win.textInputFocused || ctxPopup.visible) return;
                 if (event.key === Qt.Key_Space) {
                     if (root.primarySelectedItem()) root.quickLookOpen = !root.quickLookOpen;
                     event.accepted = true;
@@ -2806,7 +2813,7 @@ Scope {
                             z: 1
                             visible: root.viewMode !== "icon"
                             acceptedButtons: Qt.RightButton
-                            onClicked: mouse => { root.contextItem = null; root.popupAt(bgMenu, parent, mouse.x, mouse.y); }
+                            onClicked: mouse => { windowFrame.forceActiveFocus(); root.contextItem = null; root.popupAt(bgMenu, parent, mouse.x, mouse.y); }
                         }
 
                         // Empty / Search Empty / AirDrop state
@@ -2895,14 +2902,18 @@ Scope {
                             acceptedButtons: Qt.LeftButton | Qt.RightButton
                             preventStealing: true
                             onPressed: mouse => {
-                                if (mouse.button === Qt.RightButton) {
-                                    root.contextItem = null;
-                                    root.popupAt(bgMenu, parent, mouse.x, mouse.y);
-                                } else {
+                                windowFrame.forceActiveFocus();
+                                if (mouse.button !== Qt.RightButton) {
                                     root.selectedPaths = [];
                                     root.rubberBandStart = Qt.point(mouse.x, mouse.y);
                                     root.rubberBandRect = Qt.rect(mouse.x, mouse.y, 0, 0);
                                     root.rubberBandActive = true;
+                                }
+                            }
+                            onClicked: mouse => {
+                                if (mouse.button === Qt.RightButton) {
+                                    root.contextItem = null;
+                                    root.popupAt(bgMenu, parent, mouse.x, mouse.y);
                                 }
                             }
                             onPositionChanged: mouse => {
@@ -3085,6 +3096,7 @@ Scope {
                                     property point pressWinPos: Qt.point(0, 0)
                                     property bool dragArmed: false
                                     onPressed: mouse => {
+                                        windowFrame.forceActiveFocus();
                                         if (mouse.button === Qt.LeftButton) {
                                             pressWinPos = mapToItem(windowFrame, mouse.x, mouse.y);
                                             dragArmed = true;
@@ -3321,6 +3333,7 @@ Scope {
                                         property point pressWinPos: Qt.point(0, 0)
                                         property bool dragArmed: false
                                         onPressed: mouse => {
+                                            windowFrame.forceActiveFocus();
                                             if (mouse.button === Qt.LeftButton) {
                                                 pressWinPos = mapToItem(windowFrame, mouse.x, mouse.y);
                                                 dragArmed = true;
@@ -3483,6 +3496,7 @@ Scope {
                                                     property point pressWinPos: Qt.point(0, 0)
                                                     property bool dragArmed: false
                                                     onPressed: mouse => {
+                                                        windowFrame.forceActiveFocus();
                                                         if (mouse.button === Qt.LeftButton) {
                                                             pressWinPos = mapToItem(windowFrame, mouse.x, mouse.y);
                                                             dragArmed = true;
@@ -3593,6 +3607,7 @@ Scope {
                                     anchors.fill: parent
                                     acceptedButtons: Qt.RightButton
                                     onClicked: mouse => {
+                                        windowFrame.forceActiveFocus();
                                         if (parent.cur) {
                                             if (!root.isSelected(parent.cur.path)) root.selectItem(parent.cur, 0);
                                             root.contextItem = parent.cur;
@@ -3651,12 +3666,13 @@ Scope {
                                         }
                                     }
                                     TapHandler {
-                                        onTapped: { root.galleryIndex = index; root.selectItem(modelData, 0); }
+                                        onTapped: { windowFrame.forceActiveFocus(); root.galleryIndex = index; root.selectItem(modelData, 0); }
                                         onDoubleTapped: root.activateItem(modelData)
                                     }
                                     TapHandler {
                                         acceptedButtons: Qt.RightButton
                                         onTapped: eventPoint => {
+                                            windowFrame.forceActiveFocus();
                                             root.galleryIndex = index;
                                             if (!root.isSelected(modelData.path)) root.selectItem(modelData, 0);
                                             root.contextItem = modelData;
@@ -5351,6 +5367,8 @@ Scope {
                     root.send({ op: "listApps", path: root.contextItem.path, dark: root.darkMode });
                 } else if (kind === "item") {
                     root.contextApps = [];
+                } else if (kind === "bg") {
+                    root.send({ op: "clipboardGet" });
                 }
                 anchorX = Math.max(0, px);
                 anchorY = Math.max(0, py);
@@ -5360,6 +5378,7 @@ Scope {
             function closeAll() {
                 activeSubId = "";
                 visible = false;
+                windowFrame.forceActiveFocus();
             }
 
             function buildSubEntries(id, ctx, apps, sortField) {
@@ -5688,16 +5707,15 @@ Scope {
                     ctx.fill();
                     ctx.globalCompositeOperation = "source-over";
 
-                    var g = ctx.createLinearGradient(0, 1, 0, H - 1);
                     if (root.darkMode) {
-                        g.addColorStop(0, "rgba(56,56,62,0.50)");
-                        g.addColorStop(1, "rgba(30,30,34,0.58)");
+                        ctx.fillStyle = "rgba(36,36,40,0.54)";
                     } else {
+                        var g = ctx.createLinearGradient(0, 1, 0, H - 1);
                         g.addColorStop(0, "rgba(255,255,255,0.44)");
                         g.addColorStop(1, "rgba(255,255,255,0.36)");
+                        ctx.fillStyle = g;
                     }
                     outline();
-                    ctx.fillStyle = g;
                     ctx.fill();
 
                     ctx.save();
@@ -6131,6 +6149,7 @@ Scope {
                                 spacing: 2
                                 Text { text: "Start #"; color: root.textMuted; font.family: root.fam; font.pixelSize: 11 }
                                 TextField {
+                                    id: brStartNumField
                                     width: 70; height: 32; leftPadding: 8; rightPadding: 8
                                     verticalAlignment: TextInput.AlignVCenter
                                     text: bulkRenameModal.startNum.toString()
@@ -6145,6 +6164,7 @@ Scope {
                                 spacing: 2
                                 Text { text: "Padding"; color: root.textMuted; font.family: root.fam; font.pixelSize: 11 }
                                 TextField {
+                                    id: brPaddingField
                                     width: 70; height: 32; leftPadding: 8; rightPadding: 8
                                     verticalAlignment: TextInput.AlignVCenter
                                     text: bulkRenameModal.padding.toString()
