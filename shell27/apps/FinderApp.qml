@@ -177,7 +177,19 @@ Scope {
     property var prevOpsMap: ({})
     property var cancelledOpIds: ({})
     property string currentDirStamp: ""
+    property string currentDirIcon: ""
     property string errorToast: ""
+
+    function dirGlyphKind(path) {
+        if (!path) return "folder";
+        if (path === "finder://recents") return "clock";
+        if (path === "finder://airdrop") return "airdrop";
+        if (path === "finder://trash") return "trash";
+        if (path === "finder://applications") return "apps";
+        if (path.indexOf("finder://tag/") === 0) return "tag";
+        if (path === "finder://home") return "home";
+        return "folder";
+    }
     property string previewTextContent: ""
     property int galleryIndex: 0
 
@@ -1202,6 +1214,7 @@ Scope {
                 items = ev.items || [];
                 diskFreeText = ev.diskFree || "";
                 currentDirStamp = ev.stamp || "";
+                currentDirIcon = ev.dirIcon || "";
                 syncIconGridModel();
                 rebuildFlatList();
                 if (viewMode === "column" && columns.length === 0) {
@@ -2295,7 +2308,21 @@ Scope {
                         Row {
                             anchors.verticalCenter: parent.verticalCenter
                             spacing: 7
-                            WGlyph { anchors.verticalCenter: parent.verticalCenter; width: 16; height: 16; kind: "folder"; color: root.accentBlue }
+                            Image {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: 18; height: 18
+                                visible: root.currentPath.indexOf("finder://") !== 0
+                                source: root.currentDirIcon !== "" ? ("file://" + root.currentDirIcon) : Qt.resolvedUrl("../assets/folder.svg")
+                                fillMode: Image.PreserveAspectFit
+                                asynchronous: true; smooth: true
+                            }
+                            WGlyph {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: 16; height: 16
+                                visible: root.currentPath.indexOf("finder://") === 0
+                                kind: root.dirGlyphKind(root.currentPath)
+                                color: root.accentBlue
+                            }
                             Text {
                                 anchors.verticalCenter: parent.verticalCenter
                                 text: root.folderLabel(root.currentPath)
@@ -2712,22 +2739,32 @@ Scope {
                                         flatInner: 1
                                     }
 
-                                    Row {
-                                        anchors.centerIn: parent; spacing: 6
-                                        WGlyph {
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            width: 13; height: 13; kind: "folder"
-                                            color: tabItem.isAct ? root.accentBlue : root.textMuted
-                                        }
-                                        Text {
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            width: Math.min(tabItem.width - 48, implicitWidth)
-                                            elide: Text.ElideMiddle
-                                            text: tabItem.title
-                                            color: tabItem.isAct ? root.textPrimary : root.textMuted
-                                            font.family: Fonts.forWeight(tabItem.isAct ? Font.DemiBold : Font.Normal, root.fam)
-                                            font.pixelSize: 12
-                                            font.weight: tabItem.isAct ? Font.DemiBold : Font.Normal
+                                    Item {
+                                        anchors.left: parent.left
+                                        anchors.leftMargin: tabCloseBtn.visible ? 26 : 10
+                                        anchors.right: parent.right
+                                        anchors.rightMargin: 10
+                                        anchors.top: parent.top
+                                        anchors.bottom: parent.bottom
+                                        Behavior on anchors.leftMargin { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+
+                                        Row {
+                                            anchors.centerIn: parent; spacing: 6
+                                            WGlyph {
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                width: 13; height: 13; kind: "folder"
+                                                color: tabItem.isAct ? root.accentBlue : root.textMuted
+                                            }
+                                            Text {
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                width: Math.min(Math.max(20, parent.parent.width - 22), implicitWidth)
+                                                elide: Text.ElideMiddle
+                                                text: tabItem.title
+                                                color: tabItem.isAct ? root.textPrimary : root.textMuted
+                                                font.family: Fonts.forWeight(tabItem.isAct ? Font.DemiBold : Font.Normal, root.fam)
+                                                font.pixelSize: 12
+                                                font.weight: tabItem.isAct ? Font.DemiBold : Font.Normal
+                                            }
                                         }
                                     }
 
@@ -4003,20 +4040,20 @@ Scope {
                     // Status Bar
                     Rectangle {
                         width: parent.width
-                        height: root.showStatusBar ? 28 : 0
+                        height: root.showStatusBar ? 26 : 0
                         visible: height > 0
-                        color: "transparent"
+                        color: root.darkMode ? Qt.rgba(1, 1, 1, 0.025) : Qt.rgba(0, 0, 0, 0.02)
                         Rectangle { anchors.top: parent.top; width: parent.width; height: 1; color: root.lineCol }
                         Text {
-                            anchors.left: parent.left; anchors.leftMargin: 12
-                            width: Math.max(0, parent.width - 188)
-                            anchors.verticalCenter: parent.verticalCenter
+                            anchors.centerIn: parent
+                            width: Math.min(implicitWidth, Math.max(0, parent.width - (root.viewMode === "icon" ? 260 : 28)))
+                            horizontalAlignment: Text.AlignHCenter
                             elide: Text.ElideRight
                             text: (root.selectedPaths.length > 0
                                    ? (root.selectedPaths.length + " of " + root.items.length + " selected")
-                                   : (root.items.length + " items"))
+                                   : (root.items.length + (root.items.length === 1 ? " item" : " items")))
                                   + (root.diskFreeText ? (", " + root.diskFreeText) : "")
-                            color: root.textMuted; font.family: root.fam; font.pixelSize: 12
+                            color: root.textMuted; font.family: root.fam; font.pixelSize: 11
                         }
 
                         // macOS Icon Size Slider at bottom right (3 discrete configs: 56, 80, 112)
@@ -7097,98 +7134,86 @@ Scope {
 
         readonly property var single: items.length === 1 ? items[0] : null
         readonly property bool multi: items.length > 1
+        readonly property int topClearance: root.viewMode === "icon"
+            ? (toolbar.height + (tabBar.visible ? tabBar.height : 0) + (trashBanner.visible ? trashBanner.height : 0) + 10)
+            : 14
 
         Flickable {
-            anchors.fill: parent; anchors.margins: 14
+            anchors.left: parent.left; anchors.right: parent.right
+            anchors.top: parent.top; anchors.topMargin: topClearance
+            anchors.bottom: inspFooter.top
+            anchors.leftMargin: 16; anchors.rightMargin: 16
             contentHeight: inspCol.implicitHeight + 16; clip: true
             Column {
                 id: inspCol
-                width: parent.width; spacing: 12
+                width: parent.width; spacing: 14
 
                 // Empty Selection: Rich Folder Overview
                 Column {
                     width: parent.width; spacing: 10
                     visible: items.length === 0
                     Item {
-                        width: parent.width; height: 96
+                        width: parent.width; height: 124
+                        Image {
+                            anchors.centerIn: parent
+                            width: 104; height: 104
+                            visible: root.currentPath.indexOf("finder://") !== 0
+                            source: root.currentDirIcon !== "" ? ("file://" + root.currentDirIcon) : Qt.resolvedUrl("../assets/folder.svg")
+                            fillMode: Image.PreserveAspectFit; asynchronous: true; smooth: true
+                        }
                         WGlyph {
                             anchors.centerIn: parent
-                            width: 56; height: 56
-                            kind: root.currentPath === "finder://trash" ? "trash"
-                                : root.currentPath === "finder://airdrop" ? "airdrop"
-                                : "folder"
+                            width: 64; height: 64
+                            visible: root.currentPath.indexOf("finder://") === 0
+                            kind: root.dirGlyphKind(root.currentPath)
                             color: root.accentBlue
                         }
                     }
-                    Text {
-                        width: parent.width; wrapMode: Text.WrapAnywhere
-                        text: root.folderLabel(root.currentPath)
-                        color: textPrimary; font.family: Fonts.forWeight(Font.DemiBold, fam); font.pixelSize: 15; font.weight: Font.DemiBold
-                    }
-                    Text {
-                        width: parent.width
-                        text: {
-                            var dirs = 0, files = 0;
-                            for (var i = 0; i < root.items.length; i++) {
-                                if (root.items[i].isDir) dirs++;
-                                else files++;
-                            }
-                            return root.items.length + " items  (" + dirs + " folders, " + files + " files)";
+                    Column {
+                        width: parent.width; spacing: 3
+                        Text {
+                            width: parent.width; wrapMode: Text.WrapAnywhere
+                            text: root.folderLabel(root.currentPath)
+                            color: textPrimary; font.family: Fonts.forWeight(Font.DemiBold, fam); font.pixelSize: 15; font.weight: Font.DemiBold
                         }
-                        color: textMuted; font.family: fam; font.pixelSize: 12; wrapMode: Text.Wrap
-                    }
-                    Text {
-                        visible: root.diskFreeText !== ""
-                        width: parent.width
-                        text: root.diskFreeText
-                        color: textMuted; font.family: fam; font.pixelSize: 11
+                        Text {
+                            width: parent.width
+                            text: {
+                                var dirs = 0, files = 0;
+                                for (var i = 0; i < root.items.length; i++) {
+                                    if (root.items[i].isDir) dirs++;
+                                    else files++;
+                                }
+                                return "Folder — " + root.items.length + " items (" + dirs + " folders, " + files + " files)";
+                            }
+                            color: textMuted; font.family: fam; font.pixelSize: 12; wrapMode: Text.Wrap
+                        }
                     }
                     Rectangle { width: parent.width; height: 1; color: lineCol }
-                    Text {
-                        text: "Location"
-                        color: textPrimary; font.family: Fonts.forWeight(Font.DemiBold, fam); font.pixelSize: 12; font.weight: Font.DemiBold
-                    }
-                    Text {
-                        width: parent.width
-                        text: root.currentPath
-                        color: textMuted; font.family: fam; font.pixelSize: 11; elide: Text.ElideMiddle
-                    }
-                    Rectangle {
-                        id: inspCopyDirBtn
-                        width: parent.width; height: 28; radius: 8
-                        property bool copied: false
-                        scale: inspCopyDirMa.pressed ? 0.96 : 1.0
-                        Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutBack; easing.overshoot: 2 } }
-                        color: copied ? root.accentBlue
-                             : (inspCopyDirHover.hovered ? (dark ? Qt.rgba(1, 1, 1, 0.14) : Qt.rgba(0, 0, 0, 0.10))
-                                                         : (dark ? Qt.rgba(1, 1, 1, 0.08) : Qt.rgba(0, 0, 0, 0.06)))
-                        Behavior on color { ColorAnimation { duration: 160 } }
-                        Timer { id: copiedDirTimer; interval: 1400; onTriggered: inspCopyDirBtn.copied = false }
+                    Column {
+                        width: parent.width; spacing: 7
                         Text {
-                            anchors.centerIn: parent
-                            text: inspCopyDirBtn.copied ? "Copied!" : "Copy Folder Path"
-                            color: inspCopyDirBtn.copied ? "white" : textPrimary
-                            font.family: Fonts.forWeight(inspCopyDirBtn.copied ? Font.DemiBold : Font.Normal, fam)
-                            font.weight: inspCopyDirBtn.copied ? Font.DemiBold : Font.Normal
-                            font.pixelSize: 12
+                            text: "Information"
+                            color: textPrimary; font.family: Fonts.forWeight(Font.DemiBold, fam); font.pixelSize: 12; font.weight: Font.DemiBold
                         }
-                        HoverHandler { id: inspCopyDirHover }
-                        MouseArea {
-                            id: inspCopyDirMa
-                            anchors.fill: parent
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: {
-                                copyPath(root.currentPath);
-                                inspCopyDirBtn.copied = true;
-                                copiedDirTimer.restart();
-                            }
+                        Row {
+                            width: parent.width; spacing: 8
+                            visible: root.diskFreeText !== ""
+                            Text { width: 64; text: "Available"; color: textMuted; font.family: fam; font.pixelSize: 11 }
+                            Text { width: parent.width - 72; horizontalAlignment: Text.AlignRight; text: root.diskFreeText; color: textPrimary; font.family: fam; font.pixelSize: 11; elide: Text.ElideRight }
+                        }
+                        Rectangle { width: parent.width; height: 1; color: lineCol; opacity: 0.45; visible: root.diskFreeText !== "" }
+                        Row {
+                            width: parent.width; spacing: 8
+                            Text { width: 64; text: "Location"; color: textMuted; font.family: fam; font.pixelSize: 11 }
+                            Text { width: parent.width - 72; horizontalAlignment: Text.AlignRight; text: root.currentPath; color: textPrimary; font.family: fam; font.pixelSize: 11; elide: Text.ElideMiddle }
                         }
                     }
                 }
 
                 // Preview Stage (Single vs Stacked Multi-Select like Finder!)
                 Item {
-                    width: parent.width; height: 145
+                    width: parent.width; height: 124
                     visible: items.length > 0
 
                     // Stacked cards when multi-selected
@@ -7206,13 +7231,20 @@ Scope {
                         }
                     }
 
-                    // Single preview
+                    // Single preview (matches empty-selection folder size 104x104 for icons, 124px for thumbs)
                     Image {
                         anchors.centerIn: parent
                         visible: !!single && (single.thumb !== "" || single.icon !== "")
-                        width: parent.width - 16; height: 136
+                        readonly property bool hasThumb: !!single && single.thumb !== ""
+                        width: hasThumb ? (parent.width - 16) : 104
+                        height: hasThumb ? 124 : 104
                         source: single ? ("file://" + (single.thumb || single.icon)) : ""
                         fillMode: Image.PreserveAspectFit; asynchronous: true; smooth: true
+                        layer.enabled: !!single && single.isDir && single.folderColor !== ""
+                        layer.effect: MultiEffect {
+                            colorization: (!!single && single.isDir && single.folderColor !== "") ? 0.65 : 0
+                            colorizationColor: (single && single.folderColor) || "transparent"
+                        }
                     }
                 }
 
@@ -7232,13 +7264,29 @@ Scope {
 
                 Rectangle { width: parent.width; height: 1; color: lineCol; visible: !!single }
 
-                // Information rows
+                // Information rows (macOS Finder two-column key-value style)
                 Column {
-                    width: parent.width; spacing: 6; visible: !!single
+                    width: parent.width; spacing: 7; visible: !!single
                     Text { text: "Information"; color: textPrimary; font.family: Fonts.forWeight(Font.DemiBold, fam); font.pixelSize: 12; font.weight: Font.DemiBold }
-                    Text { width: parent.width; text: "Created:  " + (single ? root.formatDate(single.ctime) : ""); color: textMuted; font.family: fam; font.pixelSize: 11; elide: Text.ElideRight }
-                    Text { width: parent.width; text: "Modified:  " + (single ? root.formatDate(single.mtime) : ""); color: textMuted; font.family: fam; font.pixelSize: 11; elide: Text.ElideRight }
+                    Row {
+                        width: parent.width; spacing: 8
+                        Text { width: 64; text: "Created"; color: textMuted; font.family: fam; font.pixelSize: 11 }
+                        Text { width: parent.width - 72; horizontalAlignment: Text.AlignRight; text: single ? root.formatDate(single.ctime) : ""; color: textPrimary; font.family: fam; font.pixelSize: 11; elide: Text.ElideRight }
+                    }
+                    Rectangle { width: parent.width; height: 1; color: lineCol; opacity: 0.45 }
+                    Row {
+                        width: parent.width; spacing: 8
+                        Text { width: 64; text: "Modified"; color: textMuted; font.family: fam; font.pixelSize: 11 }
+                        Text { width: parent.width - 72; horizontalAlignment: Text.AlignRight; text: single ? root.formatDate(single.mtime) : ""; color: textPrimary; font.family: fam; font.pixelSize: 11; elide: Text.ElideRight }
+                    }
+                    Rectangle { width: parent.width; height: 1; color: lineCol; opacity: 0.45 }
+                    Row {
+                        width: parent.width; spacing: 8
+                        Text { width: 64; text: single && single.isDir ? "Contents" : "Size"; color: textMuted; font.family: fam; font.pixelSize: 11 }
+                        Text { width: parent.width - 72; horizontalAlignment: Text.AlignRight; text: single ? (single.isDir ? single.sizeText : root.formatBytes(single.size)) : ""; color: textPrimary; font.family: fam; font.pixelSize: 11; elide: Text.ElideRight }
+                    }
                 }
+                Rectangle { width: parent.width; height: 1; color: lineCol; visible: !!single }
 
                 // Interactive Tags (always visible when single item is selected)
                 Column {
@@ -7292,43 +7340,49 @@ Scope {
                     }
                 }
 
-                // Quick Copy Path Button
-                Rectangle {
-                    id: inspCopyBtn
-                    visible: !!single
-                    width: parent.width; height: 28; radius: 8
-                    property bool copied: false
-                    scale: inspCopyMa.pressed ? 0.96 : 1.0
-                    Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutBack; easing.overshoot: 2 } }
-                    color: copied ? root.accentBlue
-                         : (inspCopyHover.hovered ? (dark ? Qt.rgba(1, 1, 1, 0.14) : Qt.rgba(0, 0, 0, 0.09))
-                                                  : (dark ? Qt.rgba(1, 1, 1, 0.08) : Qt.rgba(0, 0, 0, 0.05)))
-                    Behavior on color { ColorAnimation { duration: 160 } }
-                    Timer { id: copiedTimer; interval: 1400; onTriggered: inspCopyBtn.copied = false }
-                    Text {
-                        anchors.centerIn: parent
-                        text: inspCopyBtn.copied ? "Copied!" : "Copy Path"
-                        color: inspCopyBtn.copied ? "white" : textPrimary
-                        font.family: Fonts.forWeight(inspCopyBtn.copied ? Font.DemiBold : Font.Normal, fam)
-                        font.weight: inspCopyBtn.copied ? Font.DemiBold : Font.Normal
-                        font.pixelSize: 12
-                    }
-                    HoverHandler { id: inspCopyHover }
-                    MouseArea {
-                        id: inspCopyMa
-                        anchors.fill: parent
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: {
-                            if (single) {
-                                copyPath(single.path);
-                                inspCopyBtn.copied = true;
-                                copiedTimer.restart();
-                            }
-                        }
+            }
+        }
+
+        // Pinned bottom action bar inside PreviewInspector
+        Item {
+            id: inspFooter
+            anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
+            height: (!multi && (!!single || items.length === 0)) ? 54 : 0
+            visible: height > 0
+            Rectangle { anchors.top: parent.top; width: parent.width; height: 1; color: lineCol }
+            Rectangle {
+                id: inspCopyBtn
+                anchors.left: parent.left; anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                anchors.leftMargin: 16; anchors.rightMargin: 16
+                height: 30; radius: 8
+                property bool copied: false
+                scale: inspCopyMa.pressed ? 0.96 : 1.0
+                Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutBack; easing.overshoot: 2 } }
+                color: copied ? root.accentBlue
+                     : (inspCopyHover.hovered ? (dark ? Qt.rgba(1, 1, 1, 0.14) : Qt.rgba(0, 0, 0, 0.09))
+                                              : (dark ? Qt.rgba(1, 1, 1, 0.08) : Qt.rgba(0, 0, 0, 0.05)))
+                Behavior on color { ColorAnimation { duration: 160 } }
+                Timer { id: copiedTimer; interval: 1400; onTriggered: inspCopyBtn.copied = false }
+                Text {
+                    anchors.centerIn: parent
+                    text: inspCopyBtn.copied ? "Copied!" : (single ? "Copy Path" : "Copy Folder Path")
+                    color: inspCopyBtn.copied ? "white" : textPrimary
+                    font.family: Fonts.forWeight(inspCopyBtn.copied ? Font.DemiBold : Font.Normal, fam)
+                    font.weight: inspCopyBtn.copied ? Font.DemiBold : Font.Normal
+                    font.pixelSize: 12
+                }
+                HoverHandler { id: inspCopyHover }
+                MouseArea {
+                    id: inspCopyMa
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        copyPath(single ? single.path : root.currentPath);
+                        inspCopyBtn.copied = true;
+                        copiedTimer.restart();
                     }
                 }
             }
-
         }
     }
 }
