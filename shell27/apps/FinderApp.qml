@@ -4208,12 +4208,12 @@ Scope {
                 property bool expanded: false
                 onHasActiveChanged: if (!hasActive) expanded = false
 
-                x: 10
+                x: 12
                 anchors.bottom: parent.bottom
-                anchors.bottomMargin: 10
+                anchors.bottomMargin: 12
                 width: (expanded && hasActive)
                        ? Math.min(356, windowFrame.width - 24)
-                       : (root.sidebarCollapsed ? Math.min(236, windowFrame.width - 24) : Math.max(180, sidebarCard.width - 20))
+                       : (root.sidebarCollapsed ? Math.min(236, windowFrame.width - 24) : Math.max(180, sidebarCard.width - 24))
                 height: opsFooterBody.implicitHeight + 16
                 z: 45
                 visible: opacity > 0.01
@@ -4249,21 +4249,65 @@ Scope {
                         source: opsBackdropSrc
                         autoPaddingEnabled: false
                         blurEnabled: true
-                        blur: 0.85
+                        blur: 0.92
                         blurMax: 64
-                        saturation: 0.30
-                        brightness: root.darkMode ? -0.03 : 0.03
+                        saturation: 0.45
+                        brightness: root.darkMode ? -0.02 : 0.04
                         maskEnabled: true
                         maskSource: opsBlurMask
                     }
                 }
 
+                // Subtle outer shadow
+                Rectangle {
+                    anchors.fill: parent
+                    anchors.margins: -1
+                    radius: 15
+                    color: "transparent"
+                    border.width: 1
+                    border.color: root.darkMode ? Qt.rgba(0, 0, 0, 0.36) : Qt.rgba(0, 0, 0, 0.10)
+                    z: -1
+                }
+
+                // Translucent Liquid Glass tint + specular rim highlight
                 Rectangle {
                     anchors.fill: parent
                     radius: 14
-                    color: root.darkMode ? Qt.rgba(0.14, 0.14, 0.16, 0.62) : Qt.rgba(0.96, 0.96, 0.98, 0.72)
-                    border.width: 1
-                    border.color: root.darkMode ? Qt.rgba(1, 1, 1, 0.18) : Qt.rgba(0, 0, 0, 0.12)
+                    color: root.darkMode ? Qt.rgba(0.15, 0.15, 0.17, 0.44) : Qt.rgba(1.0, 1.0, 1.0, 0.48)
+                }
+                Canvas {
+                    id: opsRimCv
+                    anchors.fill: parent
+                    onWidthChanged: requestPaint()
+                    onHeightChanged: requestPaint()
+                    Connections {
+                        target: root
+                        function onDarkModeChanged() { opsRimCv.requestPaint(); }
+                    }
+                    onPaint: {
+                        var ctx = getContext("2d");
+                        ctx.reset();
+                        var W = width, H = height;
+                        if (W < 4 || H < 4) return;
+                        var r = 13.5;
+                        ctx.beginPath();
+                        ctx.roundedRect(0.75, 0.75, W - 1.5, H - 1.5, r, r);
+                        var rg = ctx.createLinearGradient(0, 0, 0, H);
+                        if (root.darkMode) {
+                            rg.addColorStop(0.00, "rgba(255,255,255,0.28)");
+                            rg.addColorStop(0.35, "rgba(255,255,255,0.09)");
+                            rg.addColorStop(0.75, "rgba(255,255,255,0.06)");
+                            rg.addColorStop(1.00, "rgba(255,255,255,0.16)");
+                        } else {
+                            rg.addColorStop(0.00, "rgba(255,255,255,0.75)");
+                            rg.addColorStop(0.35, "rgba(255,255,255,0.25)");
+                            rg.addColorStop(0.75, "rgba(255,255,255,0.16)");
+                            rg.addColorStop(1.00, "rgba(255,255,255,0.35)");
+                        }
+                        ctx.lineWidth = 1.25;
+                        ctx.strokeStyle = rg;
+                        ctx.stroke();
+                    }
                 }
 
                 Column {
@@ -4290,11 +4334,20 @@ Scope {
                             visible: opsFooter.hasActive
                             width: 20; height: 20; radius: 10
                             color: expMa.containsMouse ? (root.darkMode ? Qt.rgba(1, 1, 1, 0.14) : Qt.rgba(0, 0, 0, 0.08)) : "transparent"
-                            Text {
-                                anchors.centerIn: parent
-                                text: opsFooter.expanded ? "‹" : "›"
-                                color: root.textMuted
-                                font.family: root.fam; font.pixelSize: 13; font.weight: Font.Bold
+                            Canvas {
+                                anchors.centerIn: parent; width: 10; height: 10
+                                property bool exp: opsFooter.expanded
+                                property color ink: root.textMuted
+                                onExpChanged: requestPaint()
+                                onInkChanged: requestPaint()
+                                onPaint: {
+                                    var ctx = getContext("2d"); ctx.clearRect(0, 0, width, height);
+                                    ctx.strokeStyle = ink; ctx.lineWidth = 1.5; ctx.lineCap = "round"; ctx.lineJoin = "round";
+                                    ctx.beginPath();
+                                    if (exp) { ctx.moveTo(6.5, 2.2); ctx.lineTo(3.2, 5.0); ctx.lineTo(6.5, 7.8); }
+                                    else     { ctx.moveTo(3.5, 2.2); ctx.lineTo(6.8, 5.0); ctx.lineTo(3.5, 7.8); }
+                                    ctx.stroke();
+                                }
                             }
                             MouseArea {
                                 id: expMa
@@ -4393,11 +4446,22 @@ Scope {
                                                 visible: opItem.modelData.pausable !== false
                                                 width: 19; height: 19; radius: 9.5
                                                 color: pauseMa.containsMouse ? (root.darkMode ? Qt.rgba(1, 1, 1, 0.16) : Qt.rgba(0, 0, 0, 0.10)) : (root.darkMode ? Qt.rgba(1, 1, 1, 0.08) : Qt.rgba(0, 0, 0, 0.05))
-                                                Text {
-                                                    anchors.centerIn: parent
-                                                    text: opItem.isPaused ? "▶" : "⏸"
-                                                    color: root.textPrimary
-                                                    font.pixelSize: 8
+                                                Canvas {
+                                                    anchors.centerIn: parent; width: 9; height: 9
+                                                    property bool pzd: opItem.isPaused
+                                                    property color ink: root.textPrimary
+                                                    onPzdChanged: requestPaint()
+                                                    onInkChanged: requestPaint()
+                                                    onPaint: {
+                                                        var ctx = getContext("2d"); ctx.clearRect(0, 0, width, height);
+                                                        ctx.fillStyle = ink;
+                                                        if (pzd) {
+                                                            ctx.beginPath(); ctx.moveTo(2.4, 1.6); ctx.lineTo(7.4, 4.5); ctx.lineTo(2.4, 7.4); ctx.closePath(); ctx.fill();
+                                                        } else {
+                                                            ctx.fillRect(2.0, 1.8, 1.8, 5.4);
+                                                            ctx.fillRect(5.2, 1.8, 1.8, 5.4);
+                                                        }
+                                                    }
                                                 }
                                                 MouseArea {
                                                     id: pauseMa
@@ -4410,11 +4474,15 @@ Scope {
                                                 visible: opItem.modelData.cancellable !== false
                                                 width: 19; height: 19; radius: 9.5
                                                 color: cancelMa.containsMouse ? Qt.rgba(0.95, 0.24, 0.22, 0.85) : (root.darkMode ? Qt.rgba(1, 1, 1, 0.08) : Qt.rgba(0, 0, 0, 0.05))
-                                                Text {
-                                                    anchors.centerIn: parent
-                                                    text: "✕"
-                                                    color: cancelMa.containsMouse ? "white" : root.textPrimary
-                                                    font.pixelSize: 9; font.weight: Font.Medium
+                                                Canvas {
+                                                    anchors.centerIn: parent; width: 9; height: 9
+                                                    property color ink: cancelMa.containsMouse ? "white" : root.textPrimary
+                                                    onInkChanged: requestPaint()
+                                                    onPaint: {
+                                                        var ctx = getContext("2d"); ctx.clearRect(0, 0, width, height);
+                                                        ctx.strokeStyle = ink; ctx.lineWidth = 1.4; ctx.lineCap = "round";
+                                                        ctx.beginPath(); ctx.moveTo(2.2, 2.2); ctx.lineTo(6.8, 6.8); ctx.moveTo(6.8, 2.2); ctx.lineTo(2.2, 6.8); ctx.stroke();
+                                                    }
                                                 }
                                                 MouseArea {
                                                     id: cancelMa
