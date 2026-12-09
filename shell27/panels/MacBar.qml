@@ -2191,6 +2191,7 @@ Scope {
         signal closeClicked()
         width: parent ? parent.width : 340
         height: Math.max(74, textCol.height + 30)
+        readonly property string otp: root.otpCode(nb.summary + "\n" + nb.body)
 
         readonly property string agoText: {
             var m = Math.floor((nb.nowMs - nb.stamp) / 60000);
@@ -2259,6 +2260,46 @@ Scope {
                 color: nb.t.fg
                 font.family: root.fontForWeight(Font.Normal, nb.t.fam); font.pixelSize: 13
                 wrapMode: Text.Wrap; maximumLineCount: 3; elide: Text.ElideRight
+            }
+            // a one-time code in the text: a "Fill Code" button, like macOS's code AutoFill
+            Item {
+                visible: nb.otp !== ""
+                width: parent.width; height: visible ? 38 : 0
+                Rectangle {
+                    id: otpBtn
+                    property bool done: false
+                    y: 8; height: 28; radius: 14
+                    width: otpRow.implicitWidth + 26
+                    color: otpMa.pressed ? nb.t.btnHover : (otpMa.containsMouse ? nb.t.btnHover : nb.t.btnOff)
+                    Row {
+                        id: otpRow
+                        anchors.centerIn: parent
+                        spacing: 7
+                        Glyph { anchors.verticalCenter: parent.verticalCenter; width: 13; height: 13; kind: otpBtn.done ? "check" : "clipboard"; color: nb.t.fg }
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: otpBtn.done ? I18n.tr("Filled and copied") : I18n.tr("Fill Code")
+                            color: nb.t.fg
+                            font.family: root.fontForWeight(Font.Medium, nb.t.fam); font.pixelSize: 13; font.weight: Font.Medium
+                        }
+                        Text {
+                            visible: !otpBtn.done
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: nb.otp
+                            color: nb.t.fg
+                            font.family: root.fontForWeight(Font.Bold, nb.t.fam); font.pixelSize: 13; font.weight: Font.Bold
+                            font.letterSpacing: 1.2
+                        }
+                    }
+                    MouseArea {
+                        id: otpMa
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: { root.otpFill(nb.otp); otpBtn.done = true; otpDone.restart(); }
+                    }
+                    Timer { id: otpDone; interval: 2500; onTriggered: otpBtn.done = false }
+                }
             }
         }
         Text {
@@ -4313,7 +4354,7 @@ Scope {
                     }
                     m.push(msep());
                     m.push(mi(I18n.tr("Hide ") + n, "", disp('hl.dsp.window.move({ workspace = "special:hidden", follow = false })')));
-                    m.push(mi("Show Hidden Windows", "", disp('hl.dsp.workspace.toggle_special("hidden")')));
+                    m.push(mi("Show Hidden Windows", "", function () { root.restoreTucked("hidden"); }));
                     m.push(msep());
                     m.push(mi(I18n.tr("Quit ") + n, "Ctrl+Q", function () { root.quitActive(); }));
                     m.push(mc("Force Quit " + n, function () { root.forceQuitActive(aw); }));
@@ -4412,14 +4453,14 @@ Scope {
                     m.push(mi("Move to Previous Workspace", "", disp('hl.dsp.window.move({ workspace = "-1" })')));
                     m.push(msep());
                 }
-                m.push(mi("Show Hidden Windows", "", disp('hl.dsp.workspace.toggle_special("hidden")')));
-                m.push(mi("Show Minimized Windows", "", disp('hl.dsp.workspace.toggle_special("minimized")')));
+                m.push(mi("Show Hidden Windows", "", function () { root.restoreTucked("hidden"); }));
+                m.push(mi("Show Minimized Windows", "", function () { root.restoreTucked("minimized"); }));
                 var tls = ToplevelManager.toplevels.values;
                 if (tls.length > 0) m.push(msep());
                 for (i = 0; i < tls.length && i < 8; i++) {
                     (function (w) {
                         var t = (w.title && w.title.length > 0) ? w.title : w.appId;
-                        m.push(mchk(t, "", w.activated, function () { w.activate(); }));
+                        m.push(mchk(t, "", w.activated, function () { root.showTl(w); }));
                     })(tls[i]);
                 }
             } else if (name === "help") {
@@ -5612,6 +5653,29 @@ Scope {
         try { if (n.hints && (n.hints["sound-file"] || n.hints["sound-name"])) return false; } catch (e) {}
         return systemNotifApps.indexOf(app) >= 0;
     }
+    // ── one-time codes (2FA) in notifications ──
+    readonly property string otpWords: "\\b(codes?|passcode|verification|verify|otp|one[- ]time|pin|2fa|two[- ]factor|authenticat\\w*)\\b"
+    function otpCode(text) {
+        var s = String(text || "");
+        if (s.length > 800) s = s.substring(0, 800);
+        var keys = [], kr = new RegExp(otpWords, "gi"), k;
+        while ((k = kr.exec(s)) !== null) keys.push(k.index);
+        if (keys.length === 0) return "";
+        var re = /(^|[^\w$€£¥#\/=.,:+-])(?:G-)?(\d{3}[ -]\d{3}|\d{4,8})(?![\w$€£¥%]|[.,:\/ -]\d)/g;
+        var best = "", bestD = 1e9, m;
+        while ((m = re.exec(s)) !== null) {
+            var digits = m[2].replace(/[ -]/g, "");
+            if (/^(19|20)\d\d$/.test(digits)) continue;
+            var pos = m.index + m[1].length, d = 1e9;
+            for (var i = 0; i < keys.length; i++) d = Math.min(d, Math.abs(keys[i] - pos));
+            if (d < bestD) { bestD = d; best = digits; }
+        }
+        return bestD <= 120 ? best : "";
+    }
+    function otpFill(code) {
+        if (!/^\d{4,8}$/.test(code)) return;
+        Quickshell.execDetached(["sh", "-c", "printf %s \"$1\" | wl-copy --sensitive; command -v wtype >/dev/null 2>&1 && wtype -- \"$1\"", "sh", code]);
+    }
     function notifReceive(n) {
         n.tracked = true;
         var id = ++root.notifSeq;
@@ -6141,6 +6205,7 @@ Scope {
             var t = root.swPending;
             root.swPending = null;
             if (!t) return;
+            if (t.tucked && t.addr !== "" && root.hub && root.hub.showWindow) { root.hub.showWindow(t.addr); return; }
             // Hyprland 0.55+ is Lua: `hyprctl dispatch` takes a Lua expression, the old "focuswindow ..." strings fail.
             var lua = "";
             if (t.ws > 0) lua += "hl.dispatch(hl.dsp.focus({ workspace = \"" + t.ws + "\" })); ";
@@ -6178,10 +6243,16 @@ Scope {
         }
         console.log("[switcher] app=" + a.appId + " matched=" + (hit ? "yes" : "no") + " addr=" + addr + " ws=" + ws);
         if (!hit && !a.appId) { try { a.win.activate(); } catch (e2) {} return; }
-        root.swPending = { addr: addr, ws: ws, cls: (a.cls || a.appId || "").replace(/[\\"']/g, "") };
+        var tucked = !!(hit && root.hub && root.hub.wsNameOf && /^special:(minimized|hidden)$/.test(root.hub.wsNameOf(hit)));
+        root.swPending = { addr: addr, ws: ws, tucked: tucked, cls: (a.cls || a.appId || "").replace(/[\\"']/g, "") };
         swFocusTimer.restart();
     }
     function swCancel() { root.swOpen = false; }
+    function showTl(tl) { if (!tl) return; if (!(root.hub && root.hub.showToplevel && root.hub.showToplevel(tl))) tl.activate(); }
+    function restoreTucked(name) {
+        if (root.hub && root.hub.restoreAll) root.hub.restoreAll(name);
+        else Hyprland.dispatch('hl.dsp.workspace.toggle_special("' + name + '")');
+    }
     IpcHandler {
         target: "switcher"
         function next(): void { root.swNext(1); }
@@ -12887,7 +12958,8 @@ Scope {
                     else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) { root.swCommit(); event.accepted = true; }
                 }
                 Keys.onReleased: event => {
-                    if (event.key === Qt.Key_Alt && !event.isAutoRepeat) { root.swCommit(); event.accepted = true; }
+                    if ((event.key === Qt.Key_Alt || event.key === Qt.Key_Meta || event.key === Qt.Key_Super_L || event.key === Qt.Key_Super_R)
+                            && !event.isAutoRepeat) { root.swCommit(); event.accepted = true; }
                 }
 
                 Loader {

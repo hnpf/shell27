@@ -22,7 +22,7 @@ Scope {
     readonly property string fam: dock ? dock.fontFamily : "Open Runde"
     readonly property bool darkMode: dock ? dock.darkMode : true
 
-    readonly property bool enabled: bar ? bar.windowBar : true
+    readonly property bool enabled: (bar ? bar.windowBar : true) && !(hub && hub.decor && hub.decor.enabled)
     readonly property bool showTitle: bar ? bar.windowBarTitle : true
     readonly property bool alwaysSymbols: bar ? bar.tlAlwaysSymbols : false
     readonly property bool colorOnHover: bar ? bar.tlColorOnHover : false

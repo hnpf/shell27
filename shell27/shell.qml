@@ -133,6 +133,7 @@ ShellRoot {
         property var siri: null
         property var siriApp: null
         property var typeToSiri: null
+        property var decor: windowDecor
         function openSettings(pane) { macDock.openPrefs(pane); }
         function toggleSiri() {
             if (typeToSiri) typeToSiri.toggle();
@@ -143,6 +144,57 @@ ShellRoot {
         property bool barWantsGeo: false
         property bool dockWantsGeo: false
         property bool cornerWantsGeo: false
+        property bool decorWantsGeo: false
+        readonly property bool anyWantsGeo: barWantsGeo || dockWantsGeo || cornerWantsGeo || decorWantsGeo
+
+        // ── minimise / hide, the macOS way ──
+        function addrOf(a) { return "0x" + String(a).replace(/^0x/, ""); }
+        function hyprOf(tl) {
+            if (!tl) return null;
+            var ts = Hyprland.toplevels.values;
+            for (var i = 0; i < ts.length; i++) if (ts[i].wayland === tl) return ts[i];
+            return null;
+        }
+        function wsNameOf(h) {
+            if (!h) return "";
+            if (h.workspace && h.workspace.name) return String(h.workspace.name);
+            var o = h.lastIpcObject;
+            return (o && o.workspace && o.workspace.name) ? String(o.workspace.name) : "";
+        }
+        function isTucked(tl) {
+            var n = wsNameOf(hyprOf(tl));
+            return n === "special:minimized" || n === "special:hidden";
+        }
+        function showWindow(addr) {
+            var a = addrOf(addr), sel = 'window = "address:' + a + '"';
+            var lua = 'local w = hl.get_window("address:' + a + '"); if not w then return end; '
+                + 'local ws = w.workspace; '
+                + 'if ws and ws.special and (ws.name == "special:minimized" or ws.name == "special:hidden") then '
+                +   'local cur = hl.get_active_workspace(); '
+                +   'if cur then hl.dispatch(hl.dsp.window.move({ workspace = tostring(cur.id), follow = false, ' + sel + ' })) end; '
+                +   'local sp = hl.get_active_special_workspace(); '
+                +   'if sp and sp.name == ws.name then hl.dispatch(hl.dsp.workspace.toggle_special(string.sub(ws.name, 9))) end '
+                + 'end; '
+                + 'hl.dispatch(hl.dsp.focus({ ' + sel + ' })); hl.dispatch(hl.dsp.window.bring_to_top())';
+            Quickshell.execDetached(["hyprctl", "eval", lua]);
+        }
+        function showToplevel(tl) {
+            var h = hyprOf(tl);
+            if (!h) return false;
+            showWindow(h.address);
+            return true;
+        }
+        function restoreAll(name) {
+            var lua = 'local cur = hl.get_active_workspace(); if not cur then return end; '
+                + 'for _, w in ipairs(hl.get_windows()) do '
+                +   'if w.workspace and w.workspace.name == "special:' + name + '" then '
+                +     'hl.dispatch(hl.dsp.window.move({ workspace = tostring(cur.id), follow = false, window = "address:" .. w.address })) '
+                +   'end '
+                + 'end; '
+                + 'local sp = hl.get_active_special_workspace(); '
+                + 'if sp and sp.name == "special:' + name + '" then hl.dispatch(hl.dsp.workspace.toggle_special("' + name + '")) end';
+            Quickshell.execDetached(["hyprctl", "eval", lua]);
+        }
         property bool barWantsWallpaper: false
         property bool dockWantsWallpaper: false
         property bool widgetsWantWallpaper: false
@@ -334,7 +386,7 @@ ShellRoot {
         Timer {
             interval: sharedHub.geoHot ? 90 : 250
             repeat: true
-            running: (sharedHub.barWantsGeo || sharedHub.dockWantsGeo || sharedHub.cornerWantsGeo) && !sharedHub.ipcOk
+            running: sharedHub.anyWantsGeo && !sharedHub.ipcOk
             triggeredOnStart: true
             onTriggered: if (!geoProc.running) geoProc.running = true
         }
@@ -366,14 +418,15 @@ ShellRoot {
             for (j = 0; j < mo.length; j++) {
                 m = mo[j];
                 key += m.name + "," + m.x + "," + m.y + "," + m.width + "," + m.height + "," + m.scale + ","
-                     + (m.activeWorkspace ? m.activeWorkspace.id : 0) + "," + (m.specialWorkspace ? m.specialWorkspace.id : 0) + ";";
+                     + (m.activeWorkspace ? m.activeWorkspace.name : "") + "," + (m.specialWorkspace ? m.specialWorkspace.name : "") + ";";
             }
             key += "|";
+            var fo = decorWantsGeo;
             for (j = 0; j < cl.length; j++) {
                 c = cl[j]; at = c.at; sz = c.size;
                 key += c.address + "," + (at ? at[0] + "," + at[1] : "") + "," + (sz ? sz[0] + "," + sz[1] : "") + ","
-                     + (c.workspace ? c.workspace.id : 0) + "," + c.monitor + "," + (c.floating ? 1 : 0) + "," + c.fullscreen + ","
-                     + (c.mapped ? 1 : 0) + (c.hidden ? 1 : 0) + ";";
+                     + (c.workspace ? c.workspace.name : "") + "," + c.monitor + "," + (c.floating ? 1 : 0) + "," + c.fullscreen + ","
+                     + (c.mapped ? 1 : 0) + (c.hidden ? 1 : 0) + (fo ? "," + c.focusHistoryID : "") + ";";
             }
             if (key === geoLast) return;
             geoLast = key;
@@ -401,7 +454,7 @@ ShellRoot {
             // fast (60 Hz) for 1.5 s after any window event, otherwise a relaxed 2.5 Hz check (idle CPU)
             interval: sharedHub.geoHot ? 16 : 400
             repeat: true
-            running: (sharedHub.barWantsGeo || sharedHub.dockWantsGeo || sharedHub.cornerWantsGeo) && !sharedHub.ipcBroken
+            running: sharedHub.anyWantsGeo && !sharedHub.ipcBroken
             triggeredOnStart: true
             onTriggered: sharedHub.ipcPoll()
         }
@@ -470,6 +523,7 @@ ShellRoot {
     Desktop { id: desktopIcons; hub: sharedHub }
     MinimizeFx { id: minFx; hub: sharedHub; effect: macDock.minimizeEffect !== undefined ? macDock.minimizeEffect : "genie"; speed: macDock.minimizeSecs !== undefined ? macDock.minimizeSecs : 0.42 }
     WindowBar { id: windowBar; hub: sharedHub }
+    WindowDecor { id: windowDecor; hub: sharedHub }
     Installer { id: depsInstaller; hub: sharedHub }
     StageManager { id: stageManager; hub: sharedHub; enabled: macBar.stageManager }
     SiriEdgeGlow { id: siriEdgeGlow; hub: sharedHub }
@@ -488,6 +542,18 @@ ShellRoot {
     // qs -c shell27 ipc call siri response "<text>"
     // qs -c shell27 ipc call siri audioLevel 0.75
     // qs -c shell27 ipc call siri dismiss
+    IpcHandler {
+        target: "windecor"
+        function toggle(): void { windowDecor.enabled = !windowDecor.enabled; }
+        function on(): void { windowDecor.enabled = true; }
+        function off(): void { windowDecor.enabled = false; }
+    }
+    IpcHandler {
+        target: "windows"
+        function raise(addr: string): void { sharedHub.showWindow(addr); }
+        function restore(name: string): void { sharedHub.restoreAll(name === "hidden" ? "hidden" : "minimized"); }
+    }
+
     IpcHandler {
         target: "siri"
         function activate(on: bool) { siriEdgeGlow.active = on; }
