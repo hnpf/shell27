@@ -171,6 +171,9 @@ Scope {
     property string compressFormat: "zip"
     property string busyLabel: ""
     property var activeOps: []
+    property int finishedOpsCount: 0
+    property var prevOpIds: []
+    property var cancelledOpIds: ({})
     property string currentDirStamp: ""
     property string errorToast: ""
     property string previewTextContent: ""
@@ -1281,7 +1284,29 @@ Scope {
             archivePasswordOpen = true;
             archivePwdField.forceActiveFocus();
         } else if (ev.event === "opsState") {
-            activeOps = ev.ops || [];
+            var nextOps = ev.ops || [];
+            var nextIds = [];
+            for (var oi = 0; oi < nextOps.length; oi++) {
+                if (nextOps[oi] && nextOps[oi].opId) nextIds.push(nextOps[oi].opId);
+            }
+            var newlyFinished = 0;
+            for (var pi = 0; pi < prevOpIds.length; pi++) {
+                var oldId = prevOpIds[pi];
+                if (nextIds.indexOf(oldId) < 0) {
+                    if (!cancelledOpIds[oldId]) newlyFinished += 1;
+                    else {
+                        var cCopy = Object.assign({}, cancelledOpIds);
+                        delete cCopy[oldId];
+                        cancelledOpIds = cCopy;
+                    }
+                }
+            }
+            if (newlyFinished > 0) {
+                finishedOpsCount += newlyFinished;
+                opsFinishedTimer.restart();
+            }
+            prevOpIds = nextIds;
+            activeOps = nextOps;
         } else if (ev.event === "dirChanged") {
             if (ev.path === currentPath && searchText === "" && !itemDragging && !rubberBandActive
                     && !ctxPopup.visible && renameModal.opacity < 0.1 && bulkRenameModal.opacity < 0.1
@@ -1444,6 +1469,12 @@ Scope {
         repeat: true
         running: win.visible
         onTriggered: root.send({ op: "opsGet" })
+    }
+
+    Timer {
+        id: opsFinishedTimer
+        interval: 10000
+        onTriggered: root.finishedOpsCount = 0
     }
 
     IpcHandler {
@@ -1748,6 +1779,10 @@ Scope {
             MouseArea { x: 0; y: parent.height - 14; width: 14; height: 14; z: 1001; cursorShape: Qt.SizeBDiagCursor; onPressed: win.startSystemResize(Qt.BottomEdge | Qt.LeftEdge) }
             MouseArea { x: parent.width - 14; y: parent.height - 14; width: 14; height: 14; z: 1001; cursorShape: Qt.SizeFDiagCursor; onPressed: win.startSystemResize(Qt.BottomEdge | Qt.RightEdge) }
 
+            Item {
+                id: shellStage
+                anchors.fill: parent
+
             // Flat translucent sidebar; the window rule supplies the compositor blur.
             Rectangle {
                 id: sidebarCard
@@ -1804,7 +1839,9 @@ Scope {
                     id: sidebarFlick
                     anchors.left: parent.left; anchors.right: parent.right
                     anchors.top: parent.top; anchors.topMargin: 40
-                    anchors.bottom: parent.bottom; anchors.bottomMargin: 8
+                    anchors.bottom: parent.bottom
+                    anchors.bottomMargin: (opsFooter.shown && !root.sidebarCollapsed) ? (opsFooter.height + 18) : 8
+                    Behavior on anchors.bottomMargin { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
                     contentHeight: sidebarCol.implicitHeight + 16
                     interactive: !root.sidebarDragging
                     clip: true
@@ -3718,38 +3755,27 @@ Scope {
                     }
                 }
 
-                // FLOATING LIQUID GLASS ACTIVITY / OPERATIONS FOOTER & ERROR TOAST
+                // FLOATING ERROR TOAST (bottom-right of mainPane)
                 Timer { id: errorToastTimer; interval: 3200; onTriggered: root.errorToast = "" }
                 Rectangle {
                     id: activityPill
-                    readonly property bool hasOps: root.activeOps.length > 0 || root.busyLabel !== ""
-                    readonly property bool showErr: root.errorToast !== "" && !hasOps
                     anchors.right: parent.right
                     anchors.rightMargin: 14
                     anchors.bottom: bottomChrome.top
                     anchors.bottomMargin: 12
-                    width: showErr ? Math.min(Math.max(120, parent.width - 28), errText.implicitWidth + 28) : 324
-                    height: showErr ? Math.max(32, errText.implicitHeight + 14) : (opsCol.implicitHeight + 16)
-                    radius: showErr ? 16 : 14
+                    width: Math.min(Math.max(120, parent.width - 28), errText.implicitWidth + 28)
+                    height: Math.max(32, errText.implicitHeight + 14)
+                    radius: 16
                     z: 40
                     visible: opacity > 0.01
-                    opacity: (hasOps || root.errorToast !== "") ? 1.0 : 0.0
+                    opacity: root.errorToast !== "" ? 1.0 : 0.0
                     Behavior on opacity { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
                     Behavior on height { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
-                    color: showErr ? Qt.rgba(0.95, 0.24, 0.22, 0.90) : (root.darkMode ? Qt.rgba(0.14, 0.14, 0.16, 0.90) : Qt.rgba(0.96, 0.96, 0.98, 0.94))
-                    border.width: 1; border.color: showErr ? Qt.rgba(1, 1, 1, 0.25) : root.lineCol
-                    GlassSlab {
-                        anchors.fill: parent; glass: true
-                        visible: !activityPill.showErr
-                        shaderUrl: root.glassShaderUrl
-                        dark: root.darkMode; baseColor: root.pillBase; cornerR: activityPill.radius
-                        thickness: 6; strengthMul: 0.25; rim: 0.16; tint: root.darkMode ? 0.48 : 0.72; flatInner: 1
-                        z: -1
-                    }
+                    color: Qt.rgba(0.95, 0.24, 0.22, 0.90)
+                    border.width: 1; border.color: Qt.rgba(1, 1, 1, 0.25)
 
                     Text {
                         id: errText
-                        visible: activityPill.showErr
                         anchors.centerIn: parent
                         width: Math.min(implicitWidth, Math.max(92, activityPill.parent.width - 56))
                         text: root.errorToast
@@ -3758,142 +3784,6 @@ Scope {
                         wrapMode: Text.WordWrap
                         maximumLineCount: 2
                         elide: Text.ElideRight
-                    }
-
-                    Column {
-                        id: opsCol
-                        visible: !activityPill.showErr
-                        anchors.left: parent.left; anchors.right: parent.right
-                        anchors.top: parent.top; anchors.margins: 8
-                        spacing: 8
-
-                        Repeater {
-                            model: root.activeOps.length > 0
-                                   ? root.activeOps
-                                   : (root.busyLabel !== "" ? [{ opId: "", label: root.busyLabel, detail: "", progress: -1, paused: false, pausable: false, cancellable: false }] : [])
-                            delegate: Column {
-                                id: opItem
-                                required property var modelData
-                                readonly property bool isPaused: !!modelData.paused
-                                readonly property real prog: (modelData.progress !== undefined && modelData.progress !== null) ? Number(modelData.progress) : -1
-                                width: opsCol.width
-                                spacing: 5
-
-                                Row {
-                                    width: parent.width
-                                    spacing: 8
-
-                                    // Spinner or Paused indicator
-                                    Item {
-                                        width: 16; height: 16
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        Canvas {
-                                            anchors.fill: parent
-                                            visible: !opItem.isPaused
-                                            onPaint: {
-                                                var ctx = getContext("2d"); ctx.clearRect(0, 0, width, height);
-                                                ctx.strokeStyle = root.accentBlue; ctx.lineWidth = 2; ctx.lineCap = "round";
-                                                ctx.beginPath(); ctx.arc(8, 8, 5.5, 0, Math.PI * 1.45); ctx.stroke();
-                                            }
-                                            RotationAnimation on rotation {
-                                                running: activityPill.visible && !opItem.isPaused
-                                                from: 0; to: 360; duration: 750; loops: Animation.Infinite
-                                            }
-                                        }
-                                        Row {
-                                            anchors.centerIn: parent
-                                            visible: opItem.isPaused
-                                            spacing: 2
-                                            Rectangle { width: 3; height: 10; radius: 1; color: root.textMuted }
-                                            Rectangle { width: 3; height: 10; radius: 1; color: root.textMuted }
-                                        }
-                                    }
-
-                                    Column {
-                                        width: Math.max(0, parent.width - 24 - (opControlsRow.visible ? opControlsRow.width + 8 : 0))
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        spacing: 1
-                                        Text {
-                                            width: parent.width
-                                            text: (opItem.modelData.label || "Working…") + (opItem.isPaused ? " (Paused)" : (opItem.prog >= 0 ? (" · " + Math.round(opItem.prog * 100) + "%") : ""))
-                                            color: root.textPrimary
-                                            font.family: root.fam; font.pixelSize: 12; font.weight: Font.Medium
-                                            elide: Text.ElideRight
-                                        }
-                                        Text {
-                                            width: parent.width
-                                            visible: (opItem.modelData.detail || "") !== ""
-                                            text: opItem.modelData.detail || ""
-                                            color: root.textMuted
-                                            font.family: root.fam; font.pixelSize: 11
-                                            elide: Text.ElideMiddle
-                                        }
-                                    }
-
-                                    Row {
-                                        id: opControlsRow
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        spacing: 4
-                                        visible: (opItem.modelData.opId || "") !== "" && (opItem.modelData.pausable !== false || opItem.modelData.cancellable !== false)
-
-                                        // Pause / Resume button
-                                        Rectangle {
-                                            visible: opItem.modelData.pausable !== false
-                                            width: 22; height: 22; radius: 11
-                                            color: pauseMa.containsMouse ? (root.darkMode ? Qt.rgba(1, 1, 1, 0.16) : Qt.rgba(0, 0, 0, 0.10)) : (root.darkMode ? Qt.rgba(1, 1, 1, 0.08) : Qt.rgba(0, 0, 0, 0.05))
-                                            Text {
-                                                anchors.centerIn: parent
-                                                text: opItem.isPaused ? "▶" : "⏸"
-                                                color: root.textPrimary
-                                                font.pixelSize: 9
-                                            }
-                                            MouseArea {
-                                                id: pauseMa
-                                                anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                                onClicked: root.send({ op: "opPause", opId: opItem.modelData.opId, paused: !opItem.isPaused })
-                                            }
-                                        }
-
-                                        // Cancel button
-                                        Rectangle {
-                                            visible: opItem.modelData.cancellable !== false
-                                            width: 22; height: 22; radius: 11
-                                            color: cancelMa.containsMouse ? Qt.rgba(0.95, 0.24, 0.22, 0.85) : (root.darkMode ? Qt.rgba(1, 1, 1, 0.08) : Qt.rgba(0, 0, 0, 0.05))
-                                            Text {
-                                                anchors.centerIn: parent
-                                                text: "✕"
-                                                color: cancelMa.containsMouse ? "white" : root.textPrimary
-                                                font.pixelSize: 10; font.weight: Font.Medium
-                                            }
-                                            MouseArea {
-                                                id: cancelMa
-                                                anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                                onClicked: root.send({ op: "opCancel", opId: opItem.modelData.opId })
-                                            }
-                                        }
-                                    }
-                                }
-
-                                // Progress track
-                                Rectangle {
-                                    width: parent.width
-                                    height: 4; radius: 2
-                                    color: root.darkMode ? Qt.rgba(1, 1, 1, 0.12) : Qt.rgba(0, 0, 0, 0.10)
-                                    clip: true
-                                    Rectangle {
-                                        height: parent.height; radius: 2
-                                        width: opItem.prog >= 0 ? Math.max(4, parent.width * Math.min(1.0, opItem.prog)) : parent.width * 0.35
-                                        color: opItem.isPaused ? root.textMuted : root.accentBlue
-                                        Behavior on width { enabled: opItem.prog >= 0; NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
-                                        SequentialAnimation on x {
-                                            running: activityPill.visible && opItem.prog < 0 && !opItem.isPaused
-                                            loops: Animation.Infinite
-                                            NumberAnimation { from: -parent.width * 0.35; to: parent.width; duration: 1100; easing.type: Easing.InOutSine }
-                                        }
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
 
@@ -4301,6 +4191,302 @@ Scope {
                                         cursorShape: parent.canConfirm ? Qt.PointingHandCursor : Qt.ArrowCursor
                                         onClicked: if (parent.canConfirm) root.confirmPicker(null)
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            } // end shellStage
+
+            // SIDEBAR-DOCKED OPERATIONS FOOTER (slide+fade, expands right over mainPane, soft blur)
+            Item {
+                id: opsFooter
+                readonly property bool hasActive: root.activeOps.length > 0 || root.busyLabel !== ""
+                readonly property bool hasFinished: root.finishedOpsCount > 0
+                readonly property bool shown: hasActive || hasFinished
+                property bool expanded: false
+
+                x: 10
+                anchors.bottom: parent.bottom
+                anchors.bottomMargin: 10
+                width: expanded
+                       ? Math.min(356, windowFrame.width - 24)
+                       : (root.sidebarCollapsed ? Math.min(236, windowFrame.width - 24) : Math.max(180, sidebarCard.width - 20))
+                height: opsFooterBody.implicitHeight + 16
+                z: 45
+                visible: opacity > 0.01
+                opacity: shown ? 1.0 : 0.0
+                Behavior on opacity { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
+                Behavior on width { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+                Behavior on height { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+
+                transform: Translate {
+                    y: opsFooter.shown ? 0 : 18
+                    Behavior on y { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+                }
+
+                // Soft backdrop blur matching context menu
+                Item {
+                    anchors.fill: parent
+                    Rectangle {
+                        id: opsBlurMask
+                        anchors.fill: parent
+                        radius: 14
+                        visible: false
+                        layer.enabled: true
+                    }
+                    ShaderEffectSource {
+                        id: opsBackdropSrc
+                        sourceItem: shellStage
+                        sourceRect: Qt.rect(opsFooter.x, opsFooter.y, opsFooter.width, opsFooter.height)
+                        live: opsFooter.visible
+                        visible: false
+                    }
+                    MultiEffect {
+                        anchors.fill: parent
+                        source: opsBackdropSrc
+                        autoPaddingEnabled: false
+                        blurEnabled: true
+                        blur: 0.85
+                        blurMax: 64
+                        saturation: 0.30
+                        brightness: root.darkMode ? -0.03 : 0.03
+                        maskEnabled: true
+                        maskSource: opsBlurMask
+                    }
+                }
+
+                Rectangle {
+                    anchors.fill: parent
+                    radius: 14
+                    color: root.darkMode ? Qt.rgba(0.14, 0.14, 0.16, 0.62) : Qt.rgba(0.96, 0.96, 0.98, 0.72)
+                    border.width: 1
+                    border.color: root.darkMode ? Qt.rgba(1, 1, 1, 0.18) : Qt.rgba(0, 0, 0, 0.12)
+                }
+
+                Column {
+                    id: opsFooterBody
+                    anchors.left: parent.left; anchors.right: parent.right
+                    anchors.top: parent.top; anchors.margins: 8
+                    spacing: 6
+
+                    // Compact header with Expand/Collapse to right
+                    Row {
+                        width: parent.width
+                        spacing: 6
+                        Text {
+                            width: parent.width - 26
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: opsFooter.hasActive
+                                  ? (root.activeOps.length > 1 ? (root.activeOps.length + " Operations") : "Operation")
+                                  : "Completed"
+                            color: root.textMuted
+                            font.family: Fonts.forWeight(Font.DemiBold, root.fam); font.pixelSize: 11; font.weight: Font.DemiBold
+                            elide: Text.ElideRight
+                        }
+                        Rectangle {
+                            width: 20; height: 20; radius: 10
+                            color: expMa.containsMouse ? (root.darkMode ? Qt.rgba(1, 1, 1, 0.14) : Qt.rgba(0, 0, 0, 0.08)) : "transparent"
+                            Text {
+                                anchors.centerIn: parent
+                                text: opsFooter.expanded ? "‹" : "›"
+                                color: root.textMuted
+                                font.family: root.fam; font.pixelSize: 13; font.weight: Font.Bold
+                            }
+                            MouseArea {
+                                id: expMa
+                                anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onClicked: opsFooter.expanded = !opsFooter.expanded
+                            }
+                        }
+                    }
+
+                    // Active operations list (expands upwards up to 180px, scrollable beyond)
+                    Flickable {
+                        id: opsFlick
+                        visible: opsFooter.hasActive
+                        width: parent.width
+                        height: Math.min(180, opsListCol.implicitHeight)
+                        contentWidth: width
+                        contentHeight: opsListCol.implicitHeight
+                        clip: true
+                        boundsBehavior: Flickable.StopAtBounds
+                        Behavior on height { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+
+                        Column {
+                            id: opsListCol
+                            width: opsFlick.width
+                            spacing: 7
+
+                            Repeater {
+                                model: root.activeOps.length > 0
+                                       ? root.activeOps
+                                       : (root.busyLabel !== "" ? [{ opId: "", label: root.busyLabel, detail: "", progress: -1, paused: false, pausable: false, cancellable: false }] : [])
+                                delegate: Column {
+                                    id: opItem
+                                    required property var modelData
+                                    readonly property bool isPaused: !!modelData.paused
+                                    readonly property real prog: (modelData.progress !== undefined && modelData.progress !== null) ? Number(modelData.progress) : -1
+                                    width: opsListCol.width
+                                    spacing: 4
+
+                                    Row {
+                                        width: parent.width
+                                        spacing: 6
+
+                                        Item {
+                                            width: 14; height: 14
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            Canvas {
+                                                anchors.fill: parent
+                                                visible: !opItem.isPaused
+                                                onPaint: {
+                                                    var ctx = getContext("2d"); ctx.clearRect(0, 0, width, height);
+                                                    ctx.strokeStyle = root.accentBlue; ctx.lineWidth = 2; ctx.lineCap = "round";
+                                                    ctx.beginPath(); ctx.arc(7, 7, 4.8, 0, Math.PI * 1.45); ctx.stroke();
+                                                }
+                                                RotationAnimation on rotation {
+                                                    running: opsFooter.visible && !opItem.isPaused
+                                                    from: 0; to: 360; duration: 750; loops: Animation.Infinite
+                                                }
+                                            }
+                                            Row {
+                                                anchors.centerIn: parent
+                                                visible: opItem.isPaused
+                                                spacing: 2
+                                                Rectangle { width: 2.5; height: 9; radius: 1; color: root.textMuted }
+                                                Rectangle { width: 2.5; height: 9; radius: 1; color: root.textMuted }
+                                            }
+                                        }
+
+                                        Column {
+                                            width: Math.max(0, parent.width - 20 - (opControlsRow.visible ? opControlsRow.width + 6 : 0))
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            spacing: 1
+                                            Text {
+                                                width: parent.width
+                                                text: (opItem.modelData.label || "Working…") + (opItem.isPaused ? " (Paused)" : (opItem.prog >= 0 ? (" · " + Math.round(opItem.prog * 100) + "%") : ""))
+                                                color: root.textPrimary
+                                                font.family: root.fam; font.pixelSize: 11; font.weight: Font.Medium
+                                                elide: Text.ElideRight
+                                            }
+                                            Text {
+                                                width: parent.width
+                                                visible: (opItem.modelData.detail || "") !== ""
+                                                text: opItem.modelData.detail || ""
+                                                color: root.textMuted
+                                                font.family: root.fam; font.pixelSize: 10
+                                                elide: Text.ElideMiddle
+                                            }
+                                        }
+
+                                        Row {
+                                            id: opControlsRow
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            spacing: 3
+                                            visible: (opItem.modelData.opId || "") !== "" && (opItem.modelData.pausable !== false || opItem.modelData.cancellable !== false)
+
+                                            Rectangle {
+                                                visible: opItem.modelData.pausable !== false
+                                                width: 19; height: 19; radius: 9.5
+                                                color: pauseMa.containsMouse ? (root.darkMode ? Qt.rgba(1, 1, 1, 0.16) : Qt.rgba(0, 0, 0, 0.10)) : (root.darkMode ? Qt.rgba(1, 1, 1, 0.08) : Qt.rgba(0, 0, 0, 0.05))
+                                                Text {
+                                                    anchors.centerIn: parent
+                                                    text: opItem.isPaused ? "▶" : "⏸"
+                                                    color: root.textPrimary
+                                                    font.pixelSize: 8
+                                                }
+                                                MouseArea {
+                                                    id: pauseMa
+                                                    anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                                    onClicked: root.send({ op: "opPause", opId: opItem.modelData.opId, paused: !opItem.isPaused })
+                                                }
+                                            }
+
+                                            Rectangle {
+                                                visible: opItem.modelData.cancellable !== false
+                                                width: 19; height: 19; radius: 9.5
+                                                color: cancelMa.containsMouse ? Qt.rgba(0.95, 0.24, 0.22, 0.85) : (root.darkMode ? Qt.rgba(1, 1, 1, 0.08) : Qt.rgba(0, 0, 0, 0.05))
+                                                Text {
+                                                    anchors.centerIn: parent
+                                                    text: "✕"
+                                                    color: cancelMa.containsMouse ? "white" : root.textPrimary
+                                                    font.pixelSize: 9; font.weight: Font.Medium
+                                                }
+                                                MouseArea {
+                                                    id: cancelMa
+                                                    anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                                    onClicked: {
+                                                        var cMap = Object.assign({}, root.cancelledOpIds);
+                                                        cMap[opItem.modelData.opId] = true;
+                                                        root.cancelledOpIds = cMap;
+                                                        root.send({ op: "opCancel", opId: opItem.modelData.opId });
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        width: parent.width
+                                        height: 3.5; radius: 2
+                                        color: root.darkMode ? Qt.rgba(1, 1, 1, 0.12) : Qt.rgba(0, 0, 0, 0.10)
+                                        clip: true
+                                        Rectangle {
+                                            height: parent.height; radius: 2
+                                            width: opItem.prog >= 0 ? Math.max(4, parent.width * Math.min(1.0, opItem.prog)) : parent.width * 0.35
+                                            color: opItem.isPaused ? root.textMuted : root.accentBlue
+                                            Behavior on width { enabled: opItem.prog >= 0; NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+                                            SequentialAnimation on x {
+                                                running: opsFooter.visible && opItem.prog < 0 && !opItem.isPaused
+                                                loops: Animation.Infinite
+                                                NumberAnimation { from: -parent.width * 0.35; to: parent.width; duration: 1100; easing.type: Easing.InOutSine }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Finished banner (persists 10s, manually dismissible)
+                    Row {
+                        visible: opsFooter.hasFinished
+                        width: parent.width
+                        spacing: 6
+                        Rectangle {
+                            width: 14; height: 14; radius: 7
+                            anchors.verticalCenter: parent.verticalCenter
+                            color: "#30D158"
+                            Text { anchors.centerIn: parent; text: "✓"; color: "white"; font.pixelSize: 9; font.weight: Font.Bold }
+                        }
+                        Text {
+                            width: Math.max(0, parent.width - 42)
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: root.finishedOpsCount === 1
+                                  ? "1 operation has finished!"
+                                  : (root.finishedOpsCount + " operations have finished!")
+                            color: root.textPrimary
+                            font.family: root.fam; font.pixelSize: 11; font.weight: Font.Medium
+                            wrapMode: Text.WordWrap
+                        }
+                        Rectangle {
+                            width: 19; height: 19; radius: 9.5
+                            anchors.verticalCenter: parent.verticalCenter
+                            color: closeFinMa.containsMouse ? (root.darkMode ? Qt.rgba(1, 1, 1, 0.16) : Qt.rgba(0, 0, 0, 0.10)) : "transparent"
+                            Text {
+                                anchors.centerIn: parent
+                                text: "✕"
+                                color: root.textMuted
+                                font.pixelSize: 9; font.weight: Font.Medium
+                            }
+                            MouseArea {
+                                id: closeFinMa
+                                anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    opsFinishedTimer.stop();
+                                    root.finishedOpsCount = 0;
                                 }
                             }
                         }
