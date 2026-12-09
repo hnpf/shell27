@@ -145,6 +145,34 @@ def save_meta(meta):
         tmp.replace(META_PATH)
 
 
+def record_recent(path_str: str, meta=None):
+    """Record a recently visited directory or opened item in finder-meta.json."""
+    if not path_str or path_str.startswith("finder://"):
+        return
+    try:
+        p = Path(path_str).expanduser()
+        if not p.exists():
+            return
+        norm = str(p)
+        if str(TRASH_FILES) and norm.startswith(str(TRASH_FILES)):
+            return
+    except OSError:
+        return
+    if meta is None:
+        meta = load_meta()
+    recents = meta.get("recents", [])
+    if not isinstance(recents, list):
+        recents = []
+    filtered = []
+    for entry in recents:
+        ep = entry.get("path", "") if isinstance(entry, dict) else str(entry)
+        if ep and ep != norm:
+            filtered.append(entry)
+    filtered.insert(0, {"path": norm, "ts": int(time.time() * 1000)})
+    meta["recents"] = filtered[:60]
+    save_meta(meta)
+
+
 def read_tags(path_str, meta):
     tags = []
     try:
@@ -538,25 +566,17 @@ def list_virtual(kind: str, show_hidden: bool, dark: bool, req_id: str, tag_filt
     meta = load_meta()
     items = []
     if kind == "recents":
-        candidates = []
-        skip = {".git", "node_modules", "__pycache__", ".cache", ".local", ".npm", ".cargo"}
-        for base in [HOME / "Desktop", HOME / "Documents", HOME / "Downloads", HOME / "Pictures", HOME / "Projects"]:
-            if not base.is_dir():
+        seen = set()
+        for entry in meta.get("recents", []):
+            ps = entry.get("path", "") if isinstance(entry, dict) else str(entry)
+            if not ps or ps in seen:
                 continue
-            for root, dirs, files in os.walk(base):
-                dirs[:] = [d for d in dirs if d not in skip and (show_hidden or not d.startswith("."))]
-                for fn in files:
-                    if not show_hidden and fn.startswith("."):
-                        continue
-                    fp = Path(root) / fn
-                    try:
-                        candidates.append((fp.stat().st_mtime, fp))
-                    except OSError:
-                        pass
-                if len(candidates) > 500:
-                    break
-        candidates.sort(key=lambda x: x[0], reverse=True)
-        for _, fp in candidates[:80]:
+            seen.add(ps)
+            fp = Path(ps)
+            if not fp.exists():
+                continue
+            if not show_hidden and fp.name.startswith("."):
+                continue
             items.append(build_entry(fp, meta, dark, req_id))
     elif kind == "applications":
         seen = set()
@@ -658,6 +678,8 @@ def handle_list(cmd):
         if not target.exists() and path == str(HOME / "iCloud Drive"):
             target.mkdir(parents=True, exist_ok=True)
         if target.is_dir():
+            if req_id.startswith("list-") and not query and not str(target).startswith(str(TRASH_FILES)):
+                record_recent(str(target), meta)
             try:
                 with os.scandir(target) as it:
                     for entry in it:
@@ -728,7 +750,8 @@ def handle_list(cmd):
 
         items = matched
 
-    items = sort_items(items, sort_by, sort_asc)
+    if not (path == "finder://recents" and not query and sort_by == "name"):
+        items = sort_items(items, sort_by, sort_asc)
     emit({
         "event": "listed",
         "reqId": req_id,
@@ -1090,6 +1113,7 @@ def handle_open(cmd):
     p = Path(path_str)
     if not p.exists():
         return
+    record_recent(str(p))
     if p.suffix.lower() == ".desktop":
         subprocess.Popen(["gio", "launch", path_str], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return
@@ -1447,6 +1471,7 @@ def handle_open_with(cmd):
     set_default = bool(cmd.get("setDefault", False))
     if not ps or not Path(ps).exists():
         return
+    record_recent(str(Path(ps)))
     if set_default and desktop_id and mime:
         try:
             subprocess.run(["xdg-mime", "default", desktop_id, mime], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
@@ -2179,6 +2204,7 @@ def handle_signing_info(cmd):
     p = Path(ps)
     if not p.exists():
         return
+    record_recent(str(p))
     lines = [{"label": "Path", "value": ps}]
     try:
         st = p.lstat()
@@ -2234,6 +2260,7 @@ def handle_file_info(cmd):
     p = Path(ps)
     if not p.exists():
         return
+    record_recent(str(p))
     lines = [{"label": "Name", "value": p.name}, {"label": "Path", "value": ps, "copyable": True}]
     try:
         st = p.lstat()
