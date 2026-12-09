@@ -16,38 +16,69 @@ Scope {
     readonly property var bar: hub ? hub.bar : null
     readonly property var dock: hub ? hub.dock : null
     property bool darkMode: true
+    property bool themeSynced: false
     property bool configLoaded: false
 
-    // ── Appearance sync: bar/dock (in-shell) OR gsettings (standalone) ──
+    // ── Appearance sync: bar/dock (in-shell) -> macbar/macdock settings.json (instant + live) -> gsettings (fallback) ──
     Connections {
         target: root.bar
-        function onDarkModeChanged() { if (root.bar) root.darkMode = root.bar.darkMode; }
+        function onDarkModeChanged() { if (root.bar) { root.darkMode = root.bar.darkMode; root.themeSynced = true; } }
     }
     Connections {
         target: root.dock
-        function onDarkModeChanged() { if (!root.bar && root.dock) root.darkMode = root.dock.darkMode; }
+        function onDarkModeChanged() { if (!root.bar && root.dock) { root.darkMode = root.dock.darkMode; root.themeSynced = true; } }
     }
 
-    // Poll gsettings color-scheme so standalone Finder follows system appearance
+    FileView {
+        id: themeStore
+        path: Quickshell.env("HOME") + "/.config/macbar/settings.json"
+        printErrors: false
+        watchChanges: true
+        onFileChanged: reload()
+        onLoaded: {
+            if (root.bar || root.dock) return;
+            try {
+                var o = JSON.parse(text());
+                if (o.darkMode !== undefined) {
+                    root.darkMode = !!o.darkMode;
+                    root.themeSynced = true;
+                }
+            } catch (e) {}
+        }
+        onLoadFailed: {
+            var dockPath = Quickshell.env("HOME") + "/.config/macdock/settings.json";
+            if (path !== dockPath) path = dockPath;
+        }
+    }
+
+    // Poll gsettings color-scheme as fallback when no shell settings.json is present
     Process {
         id: gsettingsProc
         command: ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"]
         stdout: SplitParser {
             onRead: line => {
+                if (root.bar || root.dock) return;
                 var s = line.trim();
-                if (s.indexOf("prefer-light") >= 0 && root.darkMode) root.darkMode = false;
-                else if (s.indexOf("prefer-dark") >= 0 && !root.darkMode) root.darkMode = true;
+                if (s.indexOf("prefer-light") >= 0) { root.darkMode = false; root.themeSynced = true; }
+                else if (s.indexOf("prefer-dark") >= 0) { root.darkMode = true; root.themeSynced = true; }
             }
         }
     }
     Timer {
-        interval: 2000; repeat: true; running: true; triggeredOnStart: false
+        interval: 2000; repeat: true; running: !root.bar && !root.dock; triggeredOnStart: true
         onTriggered: { gsettingsProc.running = false; gsettingsProc.running = true; }
     }
 
-    // Also pick up bar/dock on first availability
-    onBarChanged: if (bar) darkMode = bar.darkMode;
-    onDockChanged: if (!bar && dock) darkMode = dock.darkMode;
+    // Also pick up bar/dock on first availability & refresh themed icons on switch
+    onBarChanged: if (bar) { darkMode = bar.darkMode; themeSynced = true; }
+    onDockChanged: if (!bar && dock) { darkMode = dock.darkMode; themeSynced = true; }
+    onDarkModeChanged: {
+        scheduleSaveConfig();
+        if (daemon.running && configLoaded) {
+            send({ op: "sidebar", dark: darkMode });
+            refreshCurrent(true);
+        }
+    }
     readonly property string fam: dock ? dock.fontFamily : "Open Runde"
     readonly property string home: Quickshell.env("HOME")
     readonly property url glassShaderUrl: dock && dock.glassShaderUrl ? dock.glassShaderUrl : Qt.resolvedUrl("../shaders/liquidglass.frag.qsb")
@@ -1356,6 +1387,7 @@ Scope {
             errorToastTimer.restart();
         } else if (ev.event === "config") {
             var c = ev.config || {};
+            if (c.darkMode !== undefined && !root.themeSynced && !root.bar && !root.dock) darkMode = !!c.darkMode;
             if (c.viewMode) viewMode = c.viewMode;
             if (c.sortBy) sortBy = c.sortBy;
             if (c.sortAsc !== undefined) sortAsc = !!c.sortAsc;
@@ -1415,6 +1447,7 @@ Scope {
             op: "saveConfig",
             config: {
                 viewMode: viewMode,
+                darkMode: darkMode,
                 sortBy: sortBy,
                 sortAsc: sortAsc,
                 showHidden: showHidden,
@@ -1519,11 +1552,6 @@ Scope {
             if (win.visible) win.visible = false;
             else root.open("");
         }
-    }
-
-    onDarkModeChanged: {
-        send({ op: "sidebar", dark: darkMode });
-        refreshCurrent();
     }
 
     FloatingWindow {
