@@ -3728,8 +3728,8 @@ Scope {
                     anchors.rightMargin: 14
                     anchors.bottom: bottomChrome.top
                     anchors.bottomMargin: 12
-                    width: showErr ? (errRow.implicitWidth + 24) : 324
-                    height: showErr ? 32 : (opsCol.implicitHeight + 16)
+                    width: showErr ? Math.min(Math.max(120, parent.width - 28), errText.implicitWidth + 28) : 324
+                    height: showErr ? Math.max(32, errText.implicitHeight + 14) : (opsCol.implicitHeight + 16)
                     radius: showErr ? 16 : 14
                     z: 40
                     visible: opacity > 0.01
@@ -3747,16 +3747,17 @@ Scope {
                         z: -1
                     }
 
-                    Row {
-                        id: errRow
+                    Text {
+                        id: errText
                         visible: activityPill.showErr
-                        anchors.centerIn: parent; spacing: 8
-                        Text {
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: root.errorToast
-                            color: "white"
-                            font.family: root.fam; font.pixelSize: 12; font.weight: Font.Medium
-                        }
+                        anchors.centerIn: parent
+                        width: Math.min(implicitWidth, Math.max(92, activityPill.parent.width - 56))
+                        text: root.errorToast
+                        color: "white"
+                        font.family: root.fam; font.pixelSize: 12; font.weight: Font.Medium
+                        wrapMode: Text.WordWrap
+                        maximumLineCount: 2
+                        elide: Text.ElideRight
                     }
 
                     Column {

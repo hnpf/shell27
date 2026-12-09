@@ -1908,6 +1908,12 @@ def handle_extract(cmd):
     p = Path(ps)
     if not p.exists() or not p.is_file():
         return
+    try:
+        if p.stat().st_size == 0:
+            emit({"event": "error", "message": f'"{p.name}" is empty (0 bytes)'})
+            return
+    except OSError:
+        return
     parent = p.parent
     stem = p.name
     for sfx in (".tar.gz", ".tar.xz", ".tar.bz2", ".tgz", ".zip", ".rar", ".tar", ".7z"):
@@ -2009,7 +2015,14 @@ def handle_extract(cmd):
             if "password" in combined or "encrypted" in combined or "wrong" in combined or "crc failed" in combined or "passphrase" in combined or res.returncode == 82:
                 emit({"event": "extractPasswordRequired", "path": ps, "wrongPassword": bool(password)})
                 return
-            emit({"event": "error", "message": res.stderr.strip() or "Extraction failed"})
+            if "end-of-central-directory" in combined or "not a zipfile" in combined or "cannot find zipfile directory" in combined:
+                emit({"event": "error", "message": f'"{p.name}" is not a valid or complete archive'})
+                return
+            err_lines = [ln.strip() for ln in (res.stderr or "").splitlines() if ln.strip() and not ln.strip().startswith("[")]
+            err_msg = err_lines[-1] if err_lines else "Extraction failed"
+            if len(err_msg) > 120:
+                err_msg = err_msg[:117] + "…"
+            emit({"event": "error", "message": err_msg})
             return
         emit({"event": "mutated", "path": str(parent), "select": str(out_dir)})
     finally:
