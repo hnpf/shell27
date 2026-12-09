@@ -7122,6 +7122,7 @@ Scope {
     }
 
     component PreviewInspector: Item {
+        id: previewInsp
         property var items: []
         property string previewText: ""
         property bool dark: true
@@ -7134,6 +7135,19 @@ Scope {
 
         readonly property var single: items.length === 1 ? items[0] : null
         readonly property bool multi: items.length > 1
+        readonly property string selKey: items.length === 0
+            ? ("dir:" + root.currentPath)
+            : (multi ? ("multi:" + items.length + ":" + (items[0] ? items[0].path : "")) : ("single:" + (single ? single.path : "")))
+        onSelKeyChanged: inspSwitchAnim.restart()
+
+        property real stageScale: 1.0
+        property real colSlideY: 0.0
+        ParallelAnimation {
+            id: inspSwitchAnim
+            NumberAnimation { target: inspCol; property: "opacity"; from: 0.32; to: 1.0; duration: 170; easing.type: Easing.OutCubic }
+            NumberAnimation { target: previewInsp; property: "stageScale"; from: 0.91; to: 1.0; duration: 220; easing.type: Easing.OutBack; easing.overshoot: 1.4 }
+            NumberAnimation { target: previewInsp; property: "colSlideY"; from: 6; to: 0; duration: 180; easing.type: Easing.OutCubic }
+        }
         readonly property int topClearance: root.viewMode === "icon"
             ? (toolbar.height + (tabBar.visible ? tabBar.height : 0) + (trashBanner.visible ? trashBanner.height : 0) + 10)
             : 14
@@ -7147,6 +7161,7 @@ Scope {
             Column {
                 id: inspCol
                 width: parent.width; spacing: 14
+                transform: Translate { y: colSlideY }
 
                 // Empty Selection: Rich Folder Overview
                 Column {
@@ -7154,6 +7169,7 @@ Scope {
                     visible: items.length === 0
                     Item {
                         width: parent.width; height: 124
+                        scale: stageScale
                         Image {
                             anchors.centerIn: parent
                             width: 104; height: 104
@@ -7215,6 +7231,7 @@ Scope {
                 Item {
                     width: parent.width; height: 124
                     visible: items.length > 0
+                    scale: stageScale
 
                     // Stacked cards when multi-selected
                     Repeater {
@@ -7225,6 +7242,7 @@ Scope {
                             anchors.horizontalCenterOffset: (index - 1) * 10
                             anchors.verticalCenterOffset: (index - 1) * -6
                             rotation: (index - 1) * 5
+                            Behavior on rotation { NumberAnimation { duration: 200; easing.type: Easing.OutBack; easing.overshoot: 1.2 } }
                             width: 96; height: 96
                             source: items[index] ? ("file://" + (items[index].thumb || items[index].icon)) : ""
                             fillMode: Image.PreserveAspectFit; asynchronous: true
