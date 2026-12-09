@@ -4206,11 +4206,12 @@ Scope {
                 readonly property bool hasFinished: root.finishedOpsCount > 0
                 readonly property bool shown: hasActive || hasFinished
                 property bool expanded: false
+                onHasActiveChanged: if (!hasActive) expanded = false
 
                 x: 10
                 anchors.bottom: parent.bottom
                 anchors.bottomMargin: 10
-                width: expanded
+                width: (expanded && hasActive)
                        ? Math.min(356, windowFrame.width - 24)
                        : (root.sidebarCollapsed ? Math.min(236, windowFrame.width - 24) : Math.max(180, sidebarCard.width - 20))
                 height: opsFooterBody.implicitHeight + 16
@@ -4276,7 +4277,7 @@ Scope {
                         width: parent.width
                         spacing: 6
                         Text {
-                            width: parent.width - 26
+                            width: parent.width - (opsFooter.hasActive ? 26 : 0)
                             anchors.verticalCenter: parent.verticalCenter
                             text: opsFooter.hasActive
                                   ? (root.activeOps.length > 1 ? (root.activeOps.length + " Operations") : "Operation")
@@ -4286,6 +4287,7 @@ Scope {
                             elide: Text.ElideRight
                         }
                         Rectangle {
+                            visible: opsFooter.hasActive
                             width: 20; height: 20; radius: 10
                             color: expMa.containsMouse ? (root.darkMode ? Qt.rgba(1, 1, 1, 0.14) : Qt.rgba(0, 0, 0, 0.08)) : "transparent"
                             Text {
