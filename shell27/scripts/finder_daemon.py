@@ -983,8 +983,10 @@ def handle_list(cmd):
 
     items = sort_items(items, sort_by, sort_asc) if not (path == "finder://recents" and not query and sort_by == "name") else items
     stamp = ""
+    dir_icon = ""
     if not path.startswith(virtual_prefix) and not query and target.is_dir():
         stamp = _dir_stamp(target, show_hidden)
+        dir_icon = resolve_item_icon(target, True, dark)
     emit({
         "event": "listed",
         "reqId": req_id,
@@ -993,6 +995,7 @@ def handle_list(cmd):
         "diskFree": disk_free,
         "count": len(items),
         "stamp": stamp,
+        "dirIcon": dir_icon,
     })
 
 
