@@ -24,6 +24,7 @@ CONFIG_PATH = CONFIG_DIR / "finder-config.json"
 # Short-lived session state shared by all Finder windows, not a preference.
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or (HOME / ".cache" / "shell27"))
 CLIPBOARD_PATH = RUNTIME_DIR / "shell27-finder-clipboard.json"
+OPERATIONS_PATH = RUNTIME_DIR / "shell27-finder-ops.json"
 THUMB_DIR = HOME / ".cache" / "shell27" / "finder-thumbs"
 TRASH_FILES = HOME / ".local" / "share" / "Trash" / "files"
 TRASH_INFO = HOME / ".local" / "share" / "Trash" / "info"
@@ -35,11 +36,221 @@ OUT_LOCK = threading.Lock()
 META_LOCK = threading.RLock()
 SIDEBAR_LOCK = threading.RLock()
 CONFIG_LOCK = threading.RLock()
+OPS_LOCK = threading.RLock()
+LOCAL_OPS = {}
 THUMB_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4)
 THUMB_INFLIGHT = set()
 PENDING_PASTES = {}
 UNDO_STACK = []
 REDO_STACK = []
+
+
+def _pid_alive(pid: int) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _read_ops_map() -> dict:
+    with OPS_LOCK:
+        try:
+            raw = json.loads(OPERATIONS_PATH.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raw = {}
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            raw = {}
+        now = time.time()
+        cleaned = {}
+        changed = False
+        for k, v in raw.items():
+            if not isinstance(v, dict):
+                changed = True
+                continue
+            pid = int(v.get("pid", 0) or 0)
+            upd = float(v.get("updatedAt", 0) or 0)
+            if not _pid_alive(pid) or (now - upd > 3600):
+                changed = True
+                continue
+            cleaned[k] = v
+        if changed:
+            _write_ops_map(cleaned)
+        return cleaned
+
+
+def _write_ops_map(ops_map: dict):
+    with OPS_LOCK:
+        try:
+            OPERATIONS_PATH.parent.mkdir(parents=True, exist_ok=True)
+            tmp = OPERATIONS_PATH.with_name(OPERATIONS_PATH.name + ".tmp")
+            tmp.write_text(json.dumps(ops_map), encoding="utf-8")
+            tmp.replace(OPERATIONS_PATH)
+        except Exception:
+            pass
+
+
+def _emit_ops_state(ops_map=None):
+    if ops_map is None:
+        ops_map = _read_ops_map()
+    ops_list = sorted(ops_map.values(), key=lambda x: float(x.get("startedAt", 0) or 0))
+    emit({"event": "opsState", "ops": ops_list})
+
+
+class OpContext:
+    """Tracks a background file operation across Finder windows with pause/cancel."""
+
+    def __init__(self, kind: str, label: str, total_bytes: int = 0, total_items: int = 0,
+                 pausable: bool = True, cancellable: bool = True):
+        self.op_id = f"{os.getpid()}-{time.time_ns()}-{threading.get_ident()}"
+        self.kind = kind
+        self.label = label
+        self.total_bytes = max(0, int(total_bytes))
+        self.total_items = max(0, int(total_items))
+        self.done_bytes = 0
+        self.done_items = 0
+        self.detail = ""
+        self.progress = 0.0 if (total_bytes > 0 or total_items > 0) else -1.0
+        self.pausable = pausable
+        self.cancellable = cancellable
+        self.paused = False
+        self.cancelled = False
+        self.started_at = time.time()
+        self._last_flush = 0.0
+        self._proc = None
+        self._finished = False
+
+    def _to_dict(self) -> dict:
+        return {
+            "opId": self.op_id,
+            "pid": os.getpid(),
+            "kind": self.kind,
+            "label": self.label,
+            "detail": self.detail,
+            "progress": self.progress,
+            "doneBytes": self.done_bytes,
+            "totalBytes": self.total_bytes,
+            "doneItems": self.done_items,
+            "totalItems": self.total_items,
+            "pausable": self.pausable,
+            "cancellable": self.cancellable,
+            "paused": self.paused,
+            "cancelled": self.cancelled,
+            "startedAt": self.started_at,
+            "updatedAt": time.time(),
+        }
+
+    def start(self):
+        with OPS_LOCK:
+            LOCAL_OPS[self.op_id] = self
+            ops_map = _read_ops_map()
+            ops_map[self.op_id] = self._to_dict()
+            _write_ops_map(ops_map)
+        _emit_ops_state(ops_map)
+
+    def sync_flags(self):
+        ops_map = _read_ops_map()
+        remote = ops_map.get(self.op_id)
+        if remote:
+            if remote.get("cancelled"):
+                self.cancelled = True
+                self.paused = False
+            elif self.pausable:
+                self.paused = bool(remote.get("paused", False))
+
+    def wait_if_paused_or_cancelled(self) -> bool:
+        self.sync_flags()
+        while self.paused and not self.cancelled:
+            time.sleep(0.12)
+            self.sync_flags()
+        if self.cancelled and self._proc is not None:
+            try:
+                self._proc.terminate()
+            except Exception:
+                pass
+        return self.cancelled
+
+    def update(self, done_bytes=None, done_items=None, detail=None, progress=None, label=None, force=False):
+        if done_bytes is not None:
+            self.done_bytes = max(0, int(done_bytes))
+        if done_items is not None:
+            self.done_items = max(0, int(done_items))
+        if detail is not None:
+            self.detail = str(detail)
+        if label is not None:
+            self.label = str(label)
+        if progress is not None:
+            self.progress = float(progress)
+        elif self.total_bytes > 0:
+            self.progress = min(1.0, self.done_bytes / self.total_bytes)
+        elif self.total_items > 0:
+            self.progress = min(1.0, self.done_items / self.total_items)
+        now = time.monotonic()
+        if not force and (now - self._last_flush) < 0.12:
+            return
+        self._last_flush = now
+        with OPS_LOCK:
+            if self._finished:
+                return
+            ops_map = _read_ops_map()
+            ops_map[self.op_id] = self._to_dict()
+            _write_ops_map(ops_map)
+        _emit_ops_state(ops_map)
+
+    def finish(self):
+        with OPS_LOCK:
+            self._finished = True
+            LOCAL_OPS.pop(self.op_id, None)
+            ops_map = _read_ops_map()
+            ops_map.pop(self.op_id, None)
+            _write_ops_map(ops_map)
+        _emit_ops_state(ops_map)
+
+
+def handle_ops_get(cmd):
+    _emit_ops_state()
+
+
+def handle_op_pause(cmd):
+    op_id = str(cmd.get("opId", ""))
+    paused = bool(cmd.get("paused", True))
+    with OPS_LOCK:
+        local = LOCAL_OPS.get(op_id)
+        if local and local.pausable:
+            local.paused = paused
+        ops_map = _read_ops_map()
+        if op_id in ops_map and ops_map[op_id].get("pausable", True):
+            ops_map[op_id]["paused"] = paused
+            ops_map[op_id]["updatedAt"] = time.time()
+            _write_ops_map(ops_map)
+    _emit_ops_state(ops_map)
+
+
+def handle_op_cancel(cmd):
+    op_id = str(cmd.get("opId", ""))
+    with OPS_LOCK:
+        local = LOCAL_OPS.get(op_id)
+        if local:
+            local.cancelled = True
+            local.paused = False
+            if local._proc is not None:
+                try:
+                    local._proc.terminate()
+                except Exception:
+                    pass
+        ops_map = _read_ops_map()
+        if op_id in ops_map:
+            ops_map[op_id]["cancelled"] = True
+            ops_map[op_id]["paused"] = False
+            ops_map[op_id]["updatedAt"] = time.time()
+            _write_ops_map(ops_map)
+    _emit_ops_state(ops_map)
 
 
 def _push_undo(entry):
@@ -750,8 +961,10 @@ def handle_list(cmd):
 
         items = matched
 
-    if not (path == "finder://recents" and not query and sort_by == "name"):
-        items = sort_items(items, sort_by, sort_asc)
+    items = sort_items(items, sort_by, sort_asc) if not (path == "finder://recents" and not query and sort_by == "name") else items
+    stamp = ""
+    if not path.startswith(virtual_prefix) and not query and target.is_dir():
+        stamp = _dir_stamp(target, show_hidden)
     emit({
         "event": "listed",
         "reqId": req_id,
@@ -759,7 +972,48 @@ def handle_list(cmd):
         "items": items,
         "diskFree": disk_free,
         "count": len(items),
+        "stamp": stamp,
     })
+
+
+def _dir_stamp(target: Path, show_hidden: bool) -> str:
+    """Fast directory fingerprint for live reload without full UI rebuild."""
+    try:
+        st = target.stat()
+        count = 0
+        max_mt = st.st_mtime_ns
+        total_sz = 0
+        name_hash = 0
+        with os.scandir(target) as it:
+            for entry in it:
+                if not show_hidden and entry.name.startswith("."):
+                    continue
+                count += 1
+                name_hash ^= hash(entry.name)
+                try:
+                    est = entry.stat(follow_symlinks=False)
+                    if est.st_mtime_ns > max_mt:
+                        max_mt = est.st_mtime_ns
+                    total_sz += est.st_size
+                except OSError:
+                    pass
+        return f"{st.st_mtime_ns}:{count}:{max_mt}:{total_sz}:{name_hash & 0xFFFFFFFF}"
+    except OSError:
+        return ""
+
+
+def handle_check_dir(cmd):
+    path = cmd.get("path", "")
+    if not path or path.startswith("finder://"):
+        return
+    show_hidden = bool(cmd.get("showHidden", False))
+    known_stamp = str(cmd.get("knownStamp", ""))
+    target = Path(path).expanduser()
+    if not target.is_dir():
+        return
+    stamp = _dir_stamp(target, show_hidden)
+    if stamp and stamp != known_stamp:
+        emit({"event": "dirChanged", "path": path, "stamp": stamp})
 
 
 def _decode_udev_escape(s: str) -> str:
@@ -1357,16 +1611,27 @@ def _restore_one_recorded(rec):
 
 def handle_trash(cmd):
     paths = cmd.get("paths", [])
-    parent = ""
+    valid = [ps for ps in paths if Path(ps).exists() or Path(ps).is_symlink()]
+    if not valid:
+        return
+    parent = str(Path(valid[0]).parent)
+    op = OpContext("trash", f"Moving {len(valid)} item{'s' if len(valid) != 1 else ''} to Bin…",
+                   total_items=len(valid), pausable=True, cancellable=True)
+    op.start()
     trashed = []
-    for ps in paths:
-        p = Path(ps)
-        if not p.exists() and not p.is_symlink():
-            continue
-        parent = str(p.parent)
-        rec = _trash_one_recorded(ps)
-        if rec:
-            trashed.append(rec)
+    try:
+        for idx, ps in enumerate(valid):
+            if op.wait_if_paused_or_cancelled():
+                break
+            p = Path(ps)
+            parent = str(p.parent)
+            op.update(done_items=idx, detail=f"{idx + 1} of {len(valid)} · {p.name}", force=(idx == 0))
+            rec = _trash_one_recorded(ps)
+            if rec:
+                trashed.append(rec)
+            op.update(done_items=idx + 1, detail=f"{idx + 1} of {len(valid)} · {p.name}")
+    finally:
+        op.finish()
     if trashed:
         _push_undo({"type": "trash", "items": trashed})
     emit({"event": "mutated", "path": parent})
@@ -1535,17 +1800,41 @@ def handle_compress(cmd):
     seven_z = find_7z_bin()
 
     emit({"event": "busy", "label": f"Compressing {out_file.name}…"})
+    op = OpContext("compress", f"Compressing {out_file.name}…", total_items=len(paths), pausable=True, cancellable=True)
+    op.start()
     try:
+        def _run_cancellable(args):
+            proc = subprocess.Popen(args, cwd=str(parent), stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            op._proc = proc
+            while proc.poll() is None:
+                if op.wait_if_paused_or_cancelled():
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    return None
+                time.sleep(0.15)
+            out, err = proc.communicate()
+            op._proc = None
+            return subprocess.CompletedProcess(args, proc.returncode, out, err)
+
         if fmt == "zip" and password:
             if shutil.which("zip"):
                 args = ["zip", "-1", "-r", "-q", "-P", password, str(out_file)] + [p.name for p in paths]
-                res = subprocess.run(args, cwd=str(parent), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
+                res = _run_cancellable(args)
+                if res is None:
+                    out_file.unlink(missing_ok=True)
+                    return
                 if res.returncode != 0:
                     emit({"event": "error", "message": res.stderr.strip() or "Zip compression failed"})
                     return
             elif seven_z:
                 args = [seven_z, "a", "-y", "-mx=1", "-tzip", "-mem=AES256", f"-p{password}", str(out_file)] + [p.name for p in paths]
-                res = subprocess.run(args, cwd=str(parent), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
+                res = _run_cancellable(args)
+                if res is None:
+                    out_file.unlink(missing_ok=True)
+                    return
                 if res.returncode != 0:
                     emit({"event": "error", "message": res.stderr.strip() or "Zip compression failed"})
                     return
@@ -1559,13 +1848,19 @@ def handle_compress(cmd):
                     args += ["-mhe=on", f"-p{password}"]
                 args.append(str(out_file))
                 args += [p.name for p in paths]
-                res = subprocess.run(args, cwd=str(parent), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
+                res = _run_cancellable(args)
+                if res is None:
+                    out_file.unlink(missing_ok=True)
+                    return
                 if res.returncode != 0:
                     emit({"event": "error", "message": res.stderr.strip() or "7z compression failed"})
                     return
             elif shutil.which("bsdtar") and not password:
                 args = ["bsdtar", "-a", "-cf", str(out_file)] + [p.name for p in paths]
-                res = subprocess.run(args, cwd=str(parent), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
+                res = _run_cancellable(args)
+                if res is None:
+                    out_file.unlink(missing_ok=True)
+                    return
                 if res.returncode != 0:
                     emit({"event": "error", "message": res.stderr.strip() or "7z compression failed"})
                     return
@@ -1573,26 +1868,37 @@ def handle_compress(cmd):
                 emit({"event": "error", "message": "7z (p7zip) is not installed on this system"})
                 return
         elif fmt in ("tar.gz", "tar.xz"):
-            if fmt == "tar.gz":
-                with tarfile.open(out_file, "w:gz", compresslevel=3) as tf:
-                    for p in paths:
-                        tf.add(p, arcname=p.name)
-            else:
-                with tarfile.open(out_file, "w:xz") as tf:
-                    for p in paths:
-                        tf.add(p, arcname=p.name)
+            mode_str = "w:gz" if fmt == "tar.gz" else "w:xz"
+            kw = {"compresslevel": 3} if fmt == "tar.gz" else {}
+            with tarfile.open(out_file, mode_str, **kw) as tf:
+                for idx, p in enumerate(paths):
+                    if op.wait_if_paused_or_cancelled():
+                        out_file.unlink(missing_ok=True)
+                        return
+                    op.update(done_items=idx, detail=f"{idx + 1} of {len(paths)} · {p.name}", force=(idx == 0))
+                    tf.add(p, arcname=p.name)
+                    op.update(done_items=idx + 1, detail=f"{idx + 1} of {len(paths)} · {p.name}")
         else:
+            all_files = []
+            for p in paths:
+                if p.is_dir():
+                    for root_dir, _, files in os.walk(p):
+                        for fn in files:
+                            all_files.append(Path(root_dir) / fn)
+                else:
+                    all_files.append(p)
+            op.total_items = max(1, len(all_files))
             with zipfile.ZipFile(out_file, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
-                for p in paths:
-                    if p.is_dir():
-                        for root_dir, _, files in os.walk(p):
-                            for fn in files:
-                                fp = Path(root_dir) / fn
-                                zf.write(fp, fp.relative_to(parent))
-                    else:
-                        zf.write(p, p.name)
+                for idx, fp in enumerate(all_files):
+                    if op.wait_if_paused_or_cancelled():
+                        out_file.unlink(missing_ok=True)
+                        return
+                    op.update(done_items=idx, detail=f"{idx + 1} of {len(all_files)} · {fp.name}", force=(idx == 0))
+                    zf.write(fp, fp.relative_to(parent))
+                    op.update(done_items=idx + 1, detail=f"{idx + 1} of {len(all_files)} · {fp.name}")
         emit({"event": "mutated", "path": str(parent), "select": str(out_file)})
     finally:
+        op.finish()
         emit({"event": "busyDone"})
 
 
@@ -1624,12 +1930,22 @@ def handle_extract(cmd):
             pass
 
     emit({"event": "busy", "label": f"Extracting {p.name}…"})
+    op = OpContext("extract", f"Extracting {p.name}…", pausable=True, cancellable=True)
+    op.start()
     try:
         if lower.endswith(".zip"):
             try:
                 with zipfile.ZipFile(p, "r") as zf:
                     pwd_bytes = password.encode("utf-8") if password else None
-                    zf.extractall(out_dir, pwd=pwd_bytes)
+                    members = zf.infolist()
+                    op.total_items = max(1, len(members))
+                    for idx, m in enumerate(members):
+                        if op.wait_if_paused_or_cancelled():
+                            cleanup_empty()
+                            return
+                        op.update(done_items=idx, detail=f"{idx + 1} of {len(members)} · {Path(m.filename).name}", force=(idx == 0))
+                        zf.extract(m, out_dir, pwd=pwd_bytes)
+                        op.update(done_items=idx + 1, detail=f"{idx + 1} of {len(members)} · {Path(m.filename).name}")
                 emit({"event": "mutated", "path": str(parent), "select": str(out_dir)})
                 return
             except RuntimeError as e:
@@ -1644,43 +1960,48 @@ def handle_extract(cmd):
 
         if lower.endswith((".tar", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2")):
             with tarfile.open(p, "r:*") as tf:
-                tf.extractall(out_dir)
+                members = tf.getmembers()
+                op.total_items = max(1, len(members))
+                for idx, m in enumerate(members):
+                    if op.wait_if_paused_or_cancelled():
+                        cleanup_empty()
+                        return
+                    op.update(done_items=idx, detail=f"{idx + 1} of {len(members)} · {Path(m.name).name}", force=(idx == 0))
+                    tf.extract(m, out_dir)
+                    op.update(done_items=idx + 1, detail=f"{idx + 1} of {len(members)} · {Path(m.name).name}")
             emit({"event": "mutated", "path": str(parent), "select": str(out_dir)})
             return
 
         # .rar, .7z, or AES-encrypted .zip via 7z / unzip / bsdtar
         seven_z = find_7z_bin()
+        cmd_args = None
         if seven_z:
             p_arg = f"-p{password}" if password else "-p"
-            res = subprocess.run(
-                [seven_z, "x", str(p), f"-o{out_dir}", "-y", p_arg],
-                stdin=subprocess.DEVNULL,
-                start_new_session=True,
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
+            cmd_args = [seven_z, "x", str(p), f"-o{out_dir}", "-y", p_arg]
         elif lower.endswith(".zip") and shutil.which("unzip"):
-            args = ["unzip", "-o", "-q"]
-            if password:
-                args += ["-P", password]
-            else:
-                args += ["-P", ""]
-            args += [str(p), "-d", str(out_dir)]
-            res = subprocess.run(args, stdin=subprocess.DEVNULL, start_new_session=True, capture_output=True, text=True, timeout=120)
+            cmd_args = ["unzip", "-o", "-q", "-P", password or "", str(p), "-d", str(out_dir)]
         elif shutil.which("bsdtar"):
-            res = subprocess.run(
-                ["bsdtar", "-xf", str(p), "-C", str(out_dir)],
-                stdin=subprocess.DEVNULL,
-                start_new_session=True,
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
+            cmd_args = ["bsdtar", "-xf", str(p), "-C", str(out_dir)]
         else:
             cleanup_empty()
             emit({"event": "error", "message": "No extraction tool available for this archive"})
             return
+
+        proc = subprocess.Popen(cmd_args, stdin=subprocess.DEVNULL, start_new_session=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        op._proc = proc
+        while proc.poll() is None:
+            if op.wait_if_paused_or_cancelled():
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                cleanup_empty()
+                return
+            time.sleep(0.15)
+        out_txt, err_txt = proc.communicate()
+        op._proc = None
+        res = subprocess.CompletedProcess(cmd_args, proc.returncode, out_txt, err_txt)
 
         if res.returncode != 0:
             combined = (res.stdout + "\n" + res.stderr).lower()
@@ -1692,6 +2013,7 @@ def handle_extract(cmd):
             return
         emit({"event": "mutated", "path": str(parent), "select": str(out_dir)})
     finally:
+        op.finish()
         emit({"event": "busyDone"})
 
 
@@ -1759,15 +2081,121 @@ def _remove_paste_target(path):
         shutil.rmtree(path)
 
 
-def _copy_or_move_paste(src, dst, mode):
+def _measure_path_bytes(path: Path) -> int:
+    try:
+        if path.is_symlink():
+            return 0
+        if path.is_file():
+            return path.stat().st_size
+        if path.is_dir():
+            total = 0
+            for root_dir, _, files in os.walk(path):
+                for fn in files:
+                    try:
+                        fp = Path(root_dir) / fn
+                        if not fp.is_symlink():
+                            total += fp.stat().st_size
+                    except OSError:
+                        pass
+            return total
+    except OSError:
+        pass
+    return 0
+
+
+def _copy_file_with_op(src: Path, dst: Path, op: OpContext = None) -> bool:
+    buf_size = 512 * 1024
+    try:
+        with open(src, "rb") as fsrc, open(dst, "wb") as fdst:
+            while True:
+                if op is not None and op.wait_if_paused_or_cancelled():
+                    try:
+                        dst.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    return False
+                buf = fsrc.read(buf_size)
+                if not buf:
+                    break
+                fdst.write(buf)
+                if op is not None:
+                    op.update(done_bytes=op.done_bytes + len(buf),
+                              detail=f"{format_size(op.done_bytes + len(buf))} / {format_size(op.total_bytes)} · {src.name}" if op.total_bytes > 0 else src.name)
+        shutil.copystat(src, dst)
+        return True
+    except Exception:
+        if op is not None and op.cancelled:
+            try:
+                dst.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
+        raise
+
+
+def _copy_tree_with_op(src: Path, dst: Path, op: OpContext = None) -> bool:
+    dst.mkdir(parents=True, exist_ok=True)
+    for root_dir, dirs, files in os.walk(src):
+        if op is not None and op.wait_if_paused_or_cancelled():
+            return False
+        rel = Path(root_dir).relative_to(src)
+        out_root = dst / rel
+        out_root.mkdir(parents=True, exist_ok=True)
+        for d in dirs:
+            d_src = Path(root_dir) / d
+            d_dst = out_root / d
+            if d_src.is_symlink():
+                os.symlink(os.readlink(d_src), d_dst)
+            else:
+                d_dst.mkdir(parents=True, exist_ok=True)
+        for fn in files:
+            if op is not None and op.wait_if_paused_or_cancelled():
+                return False
+            f_src = Path(root_dir) / fn
+            f_dst = out_root / fn
+            if f_src.is_symlink():
+                shutil.copy2(f_src, f_dst, follow_symlinks=False)
+            else:
+                if not _copy_file_with_op(f_src, f_dst, op):
+                    return False
+    try:
+        shutil.copystat(src, dst)
+    except OSError:
+        pass
+    return True
+
+
+def _copy_or_move_paste(src, dst, mode, op: OpContext = None) -> bool:
+    if op is not None and op.wait_if_paused_or_cancelled():
+        return False
     if mode == "move":
-        shutil.move(str(src), str(dst))
-    elif src.is_symlink():
+        try:
+            os.rename(str(src), str(dst))
+            if op is not None:
+                sz = _measure_path_bytes(dst)
+                op.update(done_bytes=op.done_bytes + sz, detail=src.name)
+            return True
+        except OSError:
+            pass
+        if src.is_symlink():
+            shutil.copy2(src, dst, follow_symlinks=False)
+            src.unlink(missing_ok=True)
+            return True
+        if src.is_dir():
+            if not _copy_tree_with_op(src, dst, op):
+                return False
+            shutil.rmtree(src, ignore_errors=True)
+            return True
+        if not _copy_file_with_op(src, dst, op):
+            return False
+        src.unlink(missing_ok=True)
+        return True
+    if src.is_symlink():
         shutil.copy2(src, dst, follow_symlinks=False)
-    elif src.is_dir():
-        shutil.copytree(src, dst)
-    else:
-        shutil.copy2(src, dst)
+        return True
+    if src.is_dir():
+        return _copy_tree_with_op(src, dst, op)
+    return _copy_file_with_op(src, dst, op)
 
 
 def _finish_paste(transfer_id, state):
@@ -1817,7 +2245,9 @@ def _apply_paste_choice(state, task, choice, new_name=""):
             dst = candidate if not candidate.exists() and not candidate.is_symlink() else _unique_paste_path(candidate)
         else:
             dst = _unique_paste_path(dst)
-    _copy_or_move_paste(src, dst, mode)
+    _copy_or_move_paste(src, dst, mode, state.get("op"))
+    if state.get("op") and state["op"].cancelled:
+        return
     state["affected"].append(str(dst))
     if choice != "replace":
         state["recorded"].append({"op": mode, "src": str(src), "dst": str(dst)})
@@ -1827,42 +2257,66 @@ def _advance_paste(transfer_id):
     state = PENDING_PASTES.get(transfer_id)
     if not state:
         return
-    while state["tasks"]:
-        task = state["tasks"].pop(0)
-        src, dst = task["src"], task["dst"]
-        if task.get("cleanup"):
-            try:
-                src.rmdir()
-            except OSError:
-                pass
-            continue
-        if not src.exists() and not src.is_symlink():
-            continue
-        if state["mode"] == "move" and src.parent == dst.parent:
-            continue
-        state["sourceParents"].add(str(src.parent))
-        if not dst.exists() and not dst.is_symlink():
-            _copy_or_move_paste(src, dst, state["mode"])
-            state["recorded"].append({"op": state["mode"], "src": str(src), "dst": str(dst)})
-            state["affected"].append(str(dst))
-            continue
-        choice = state.get("applyAll")
-        if choice:
-            _apply_paste_choice(state, task, choice)
-            continue
-        state["current"] = task
-        emit({
-            "event": "pasteConflict",
-            "transferId": transfer_id,
-            "mode": state["mode"],
-            "source": str(src),
-            "destination": str(dst),
-            "sourceInfo": _paste_info(src),
-            "destinationInfo": _paste_info(dst),
-            "differences": _paste_differences(src, dst),
-            "mergeAllowed": src.is_dir() and dst.is_dir() and not src.is_symlink() and not dst.is_symlink(),
-        })
-        return
+    op = state.get("op")
+    if op is None:
+        total_b = sum(_measure_path_bytes(t["src"]) for t in state["tasks"] if not t.get("cleanup"))
+        total_n = sum(1 for t in state["tasks"] if not t.get("cleanup"))
+        verb = "Moving" if state["mode"] == "move" else "Copying"
+        op = OpContext(state["mode"], f"{verb} {total_n} item{'s' if total_n != 1 else ''}…",
+                       total_bytes=total_b, total_items=total_n, pausable=True, cancellable=True)
+        state["op"] = op
+        op.start()
+    try:
+        while state["tasks"]:
+            if op.wait_if_paused_or_cancelled():
+                break
+            task = state["tasks"].pop(0)
+            src, dst = task["src"], task["dst"]
+            if task.get("cleanup"):
+                try:
+                    src.rmdir()
+                except OSError:
+                    pass
+                continue
+            if not src.exists() and not src.is_symlink():
+                continue
+            if state["mode"] == "move" and src.parent == dst.parent:
+                continue
+            state["sourceParents"].add(str(src.parent))
+            op.update(detail=src.name, force=True)
+            if not dst.exists() and not dst.is_symlink():
+                if not _copy_or_move_paste(src, dst, state["mode"], op):
+                    break
+                state["recorded"].append({"op": state["mode"], "src": str(src), "dst": str(dst)})
+                state["affected"].append(str(dst))
+                op.update(done_items=op.done_items + 1)
+                continue
+            choice = state.get("applyAll")
+            if choice:
+                _apply_paste_choice(state, task, choice)
+                if op.cancelled:
+                    break
+                op.update(done_items=op.done_items + 1)
+                continue
+            state["current"] = task
+            op.finish()
+            state["op"] = None
+            emit({
+                "event": "pasteConflict",
+                "transferId": transfer_id,
+                "mode": state["mode"],
+                "source": str(src),
+                "destination": str(dst),
+                "sourceInfo": _paste_info(src),
+                "destinationInfo": _paste_info(dst),
+                "differences": _paste_differences(src, dst),
+                "mergeAllowed": src.is_dir() and dst.is_dir() and not src.is_symlink() and not dst.is_symlink(),
+            })
+            return
+    finally:
+        if state.get("op") is op:
+            op.finish()
+            state["op"] = None
     _finish_paste(transfer_id, state)
 
 
@@ -2916,13 +3370,21 @@ def main():
             elif op == "deletePermanently":
                 handle_delete_permanently(cmd)
             elif op == "trash":
-                handle_trash(cmd)
+                run_bg(handle_trash, cmd)
             elif op == "emptyTrash":
                 handle_empty_trash(cmd)
             elif op == "paste":
-                handle_paste(cmd)
+                run_bg(handle_paste, cmd)
             elif op == "resolvePaste":
-                handle_resolve_paste(cmd)
+                run_bg(handle_resolve_paste, cmd)
+            elif op == "opsGet":
+                handle_ops_get(cmd)
+            elif op == "opPause":
+                handle_op_pause(cmd)
+            elif op == "opCancel":
+                handle_op_cancel(cmd)
+            elif op == "checkDir":
+                handle_check_dir(cmd)
             elif op == "clipboardSet":
                 handle_clipboard_set(cmd)
             elif op == "clipboardGet":
