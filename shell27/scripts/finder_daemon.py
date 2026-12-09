@@ -107,10 +107,11 @@ class OpContext:
     """Tracks a background file operation across Finder windows with pause/cancel."""
 
     def __init__(self, kind: str, label: str, total_bytes: int = 0, total_items: int = 0,
-                 pausable: bool = True, cancellable: bool = True):
+                 pausable: bool = True, cancellable: bool = True, dest: str = ""):
         self.op_id = f"{os.getpid()}-{time.time_ns()}-{threading.get_ident()}"
         self.kind = kind
         self.label = label
+        self.dest = str(dest or "")
         self.total_bytes = max(0, int(total_bytes))
         self.total_items = max(0, int(total_items))
         self.done_bytes = 0
@@ -123,6 +124,10 @@ class OpContext:
         self.cancelled = False
         self.started_at = time.time()
         self._last_flush = 0.0
+        self._last_speed_t = time.monotonic()
+        self._last_speed_b = 0
+        self.speed_bps = 0.0
+        self.eta_sec = -1
         self._proc = None
         self._finished = False
 
@@ -132,12 +137,15 @@ class OpContext:
             "pid": os.getpid(),
             "kind": self.kind,
             "label": self.label,
+            "dest": self.dest,
             "detail": self.detail,
             "progress": self.progress,
             "doneBytes": self.done_bytes,
             "totalBytes": self.total_bytes,
             "doneItems": self.done_items,
             "totalItems": self.total_items,
+            "speedBps": int(self.speed_bps),
+            "etaSec": int(self.eta_sec),
             "pausable": self.pausable,
             "cancellable": self.cancellable,
             "paused": self.paused,
@@ -194,6 +202,18 @@ class OpContext:
         now = time.monotonic()
         if not force and (now - self._last_flush) < 0.12:
             return
+        dt = now - self._last_speed_t
+        if dt >= 0.35 and self.total_bytes > 0 and not self.paused:
+            db = self.done_bytes - self._last_speed_b
+            inst_speed = max(0.0, db / dt)
+            self.speed_bps = inst_speed if self.speed_bps <= 0 else (0.65 * self.speed_bps + 0.35 * inst_speed)
+            self._last_speed_t = now
+            self._last_speed_b = self.done_bytes
+            rem = max(0, self.total_bytes - self.done_bytes)
+            self.eta_sec = int(rem / self.speed_bps) if self.speed_bps > 1024 else -1
+        elif self.paused:
+            self._last_speed_t = now
+            self._last_speed_b = self.done_bytes
         self._last_flush = now
         with OPS_LOCK:
             if self._finished:
@@ -1616,7 +1636,7 @@ def handle_trash(cmd):
         return
     parent = str(Path(valid[0]).parent)
     op = OpContext("trash", f"Moving {len(valid)} item{'s' if len(valid) != 1 else ''} to Bin…",
-                   total_items=len(valid), pausable=True, cancellable=True)
+                   total_items=len(valid), pausable=True, cancellable=True, dest="finder://trash")
     op.start()
     trashed = []
     try:
@@ -1800,7 +1820,7 @@ def handle_compress(cmd):
     seven_z = find_7z_bin()
 
     emit({"event": "busy", "label": f"Compressing {out_file.name}…"})
-    op = OpContext("compress", f"Compressing {out_file.name}…", total_items=len(paths), pausable=True, cancellable=True)
+    op = OpContext("compress", f"Compressing {out_file.name}…", total_items=len(paths), pausable=True, cancellable=True, dest=str(parent))
     op.start()
     try:
         def _run_cancellable(args):
@@ -1936,7 +1956,7 @@ def handle_extract(cmd):
             pass
 
     emit({"event": "busy", "label": f"Extracting {p.name}…"})
-    op = OpContext("extract", f"Extracting {p.name}…", pausable=True, cancellable=True)
+    op = OpContext("extract", f"Extracting {p.name}…", pausable=True, cancellable=True, dest=str(out_dir))
     op.start()
     try:
         if lower.endswith(".zip"):
@@ -2276,7 +2296,7 @@ def _advance_paste(transfer_id):
         total_n = sum(1 for t in state["tasks"] if not t.get("cleanup"))
         verb = "Moving" if state["mode"] == "move" else "Copying"
         op = OpContext(state["mode"], f"{verb} {total_n} item{'s' if total_n != 1 else ''}…",
-                       total_bytes=total_b, total_items=total_n, pausable=True, cancellable=True)
+                       total_bytes=total_b, total_items=total_n, pausable=True, cancellable=True, dest=str(state["dest"]))
         state["op"] = op
         op.start()
     try:

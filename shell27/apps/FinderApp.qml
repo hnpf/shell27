@@ -172,7 +172,9 @@ Scope {
     property string busyLabel: ""
     property var activeOps: []
     property int finishedOpsCount: 0
+    property string lastFinishedDest: ""
     property var prevOpIds: []
+    property var prevOpsMap: ({})
     property var cancelledOpIds: ({})
     property string currentDirStamp: ""
     property string errorToast: ""
@@ -1286,15 +1288,23 @@ Scope {
         } else if (ev.event === "opsState") {
             var nextOps = ev.ops || [];
             var nextIds = [];
+            var nextMap = {};
             for (var oi = 0; oi < nextOps.length; oi++) {
-                if (nextOps[oi] && nextOps[oi].opId) nextIds.push(nextOps[oi].opId);
+                var o = nextOps[oi];
+                if (o && o.opId) {
+                    nextIds.push(o.opId);
+                    nextMap[o.opId] = o;
+                }
             }
             var newlyFinished = 0;
+            var finDest = "";
             for (var pi = 0; pi < prevOpIds.length; pi++) {
                 var oldId = prevOpIds[pi];
                 if (nextIds.indexOf(oldId) < 0) {
-                    if (!cancelledOpIds[oldId]) newlyFinished += 1;
-                    else {
+                    if (!cancelledOpIds[oldId]) {
+                        newlyFinished += 1;
+                        if (prevOpsMap[oldId] && prevOpsMap[oldId].dest) finDest = prevOpsMap[oldId].dest;
+                    } else {
                         var cCopy = Object.assign({}, cancelledOpIds);
                         delete cCopy[oldId];
                         cancelledOpIds = cCopy;
@@ -1303,9 +1313,11 @@ Scope {
             }
             if (newlyFinished > 0) {
                 finishedOpsCount += newlyFinished;
+                if (finDest !== "") lastFinishedDest = finDest;
                 opsFinishedTimer.restart();
             }
             prevOpIds = nextIds;
+            prevOpsMap = nextMap;
             activeOps = nextOps;
         } else if (ev.event === "dirChanged") {
             if (ev.path === currentPath && searchText === "" && !itemDragging && !rubberBandActive
@@ -1474,7 +1486,7 @@ Scope {
     Timer {
         id: opsFinishedTimer
         interval: 10000
-        onTriggered: root.finishedOpsCount = 0
+        onTriggered: { root.finishedOpsCount = 0; root.lastFinishedDest = ""; }
     }
 
     IpcHandler {
@@ -4207,6 +4219,21 @@ Scope {
                 readonly property bool shown: hasActive || hasFinished
                 property bool expanded: false
                 onHasActiveChanged: if (!hasActive) expanded = false
+                onShownChanged: if (shown) opsBackdropSrc.scheduleUpdate()
+
+                function formatSpeedEta(bps, eta) {
+                    var parts = [];
+                    if (bps > 0) {
+                        if (bps >= 1073741824) parts.push((bps / 1073741824).toFixed(1) + " GB/s");
+                        else if (bps >= 1048576) parts.push((bps / 1048576).toFixed(1) + " MB/s");
+                        else if (bps >= 1024) parts.push(Math.round(bps / 1024) + " KB/s");
+                    }
+                    if (eta >= 0) {
+                        if (eta < 60) parts.push(eta + "s left");
+                        else parts.push(Math.floor(eta / 60) + "m " + (eta % 60) + "s left");
+                    }
+                    return parts.join(" · ");
+                }
 
                 x: 12
                 anchors.bottom: parent.bottom
@@ -4225,6 +4252,13 @@ Scope {
                 transform: Translate {
                     y: opsFooter.shown ? 0 : 18
                     Behavior on y { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+                }
+
+                // Base backing so the first frame before MultiEffect FBO allocation is never transparent
+                Rectangle {
+                    anchors.fill: parent
+                    radius: 14
+                    color: root.darkMode ? Qt.rgba(0.14, 0.14, 0.17, 0.72) : Qt.rgba(0.94, 0.94, 0.96, 0.78)
                 }
 
                 // Soft backdrop blur matching context menu
@@ -4391,34 +4425,57 @@ Scope {
                                         spacing: 6
 
                                         Item {
-                                            width: 14; height: 14
+                                            width: 18; height: 18
                                             anchors.verticalCenter: parent.verticalCenter
                                             Canvas {
                                                 anchors.fill: parent
-                                                visible: !opItem.isPaused
+                                                property real pval: opItem.prog
+                                                property bool pzd: opItem.isPaused
+                                                property bool dk: root.darkMode
+                                                onPvalChanged: requestPaint()
+                                                onPzdChanged: requestPaint()
+                                                onDkChanged: requestPaint()
                                                 onPaint: {
                                                     var ctx = getContext("2d"); ctx.clearRect(0, 0, width, height);
-                                                    ctx.strokeStyle = root.accentBlue; ctx.lineWidth = 2; ctx.lineCap = "round";
-                                                    ctx.beginPath(); ctx.arc(7, 7, 4.8, 0, Math.PI * 1.45); ctx.stroke();
+                                                    var cx = width / 2, cy = height / 2, r = 6.5;
+                                                    if (pval >= 0) {
+                                                        ctx.strokeStyle = dk ? "rgba(255,255,255,0.16)" : "rgba(0,0,0,0.12)";
+                                                        ctx.lineWidth = 2.1;
+                                                        ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke();
+                                                        ctx.strokeStyle = pzd ? root.textMuted : root.accentBlue;
+                                                        ctx.lineCap = "round";
+                                                        ctx.beginPath();
+                                                        ctx.arc(cx, cy, r, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.max(0.02, Math.min(1.0, pval)));
+                                                        ctx.stroke();
+                                                    } else if (!pzd) {
+                                                        ctx.strokeStyle = root.accentBlue; ctx.lineWidth = 2.1; ctx.lineCap = "round";
+                                                        ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 1.45); ctx.stroke();
+                                                    }
                                                 }
                                                 RotationAnimation on rotation {
-                                                    running: opsFooter.visible && !opItem.isPaused
+                                                    running: opsFooter.visible && opItem.prog < 0 && !opItem.isPaused
                                                     from: 0; to: 360; duration: 750; loops: Animation.Infinite
                                                 }
                                             }
                                             Row {
                                                 anchors.centerIn: parent
                                                 visible: opItem.isPaused
-                                                spacing: 2
-                                                Rectangle { width: 2.5; height: 9; radius: 1; color: root.textMuted }
-                                                Rectangle { width: 2.5; height: 9; radius: 1; color: root.textMuted }
+                                                spacing: 1.5
+                                                Rectangle { width: 2; height: 7; radius: 1; color: root.textMuted }
+                                                Rectangle { width: 2; height: 7; radius: 1; color: root.textMuted }
                                             }
                                         }
 
                                         Column {
-                                            width: Math.max(0, parent.width - 20 - (opControlsRow.visible ? opControlsRow.width + 6 : 0))
+                                            width: Math.max(0, parent.width - 24 - (opControlsRow.visible ? opControlsRow.width + 6 : 0))
                                             anchors.verticalCenter: parent.verticalCenter
                                             spacing: 1
+                                            readonly property string speedText: opsFooter.formatSpeedEta(Number(opItem.modelData.speedBps || 0), Number(opItem.modelData.etaSec !== undefined ? opItem.modelData.etaSec : -1))
+                                            readonly property string subLine: {
+                                                var d = opItem.modelData.detail || "";
+                                                if (opsFooter.expanded && speedText !== "") return d !== "" ? (speedText + " · " + d) : speedText;
+                                                return d !== "" ? d : speedText;
+                                            }
                                             Text {
                                                 width: parent.width
                                                 text: (opItem.modelData.label || "Working…") + (opItem.isPaused ? " (Paused)" : (opItem.prog >= 0 ? (" · " + Math.round(opItem.prog * 100) + "%") : ""))
@@ -4428,11 +4485,17 @@ Scope {
                                             }
                                             Text {
                                                 width: parent.width
-                                                visible: (opItem.modelData.detail || "") !== ""
-                                                text: opItem.modelData.detail || ""
+                                                visible: parent.subLine !== ""
+                                                text: parent.subLine
                                                 color: root.textMuted
                                                 font.family: root.fam; font.pixelSize: 10
                                                 elide: Text.ElideMiddle
+                                            }
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                enabled: (opItem.modelData.dest || "") !== ""
+                                                cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                                onClicked: root.navigateTo(opItem.modelData.dest, true)
                                             }
                                         }
 
@@ -4540,6 +4603,17 @@ Scope {
                             color: root.textPrimary
                             font.family: root.fam; font.pixelSize: 11; font.weight: Font.Medium
                             wrapMode: Text.WordWrap
+                            MouseArea {
+                                anchors.fill: parent
+                                enabled: root.lastFinishedDest !== ""
+                                cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                onClicked: {
+                                    root.navigateTo(root.lastFinishedDest, true);
+                                    opsFinishedTimer.stop();
+                                    root.finishedOpsCount = 0;
+                                    root.lastFinishedDest = "";
+                                }
+                            }
                         }
                         Rectangle {
                             width: 19; height: 19; radius: 9.5
@@ -4557,6 +4631,7 @@ Scope {
                                 onClicked: {
                                     opsFinishedTimer.stop();
                                     root.finishedOpsCount = 0;
+                                    root.lastFinishedDest = "";
                                 }
                             }
                         }
