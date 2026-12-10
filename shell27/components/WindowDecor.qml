@@ -33,7 +33,7 @@ Scope {
     readonly property string fam: dock ? dock.fontFamily : "Open Runde"
 
     // ── settings ──
-    property bool enabled: true
+    property bool enabled: false
     property bool showTitle: true
     property int radius: 10                       // window corner radius (macOS: 10)
     property var excludeClasses: ["org.quickshell", "quickshell"]
