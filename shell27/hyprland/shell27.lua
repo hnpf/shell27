@@ -35,6 +35,9 @@ hl.on("hyprland.start", function()
 end)
 -- The Settings window floats and centres itself: the shell registers its own window rule at start-up, so this file needs none.
 
+-- env
+hl.env("QSG_RENDER_LOOP", "basic")
+
 -- keybinds (the name after -c is the config folder name, case-sensitive)
 local qs = "qs -c shell27 ipc call "
 
