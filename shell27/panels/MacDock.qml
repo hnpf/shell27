@@ -3739,7 +3739,7 @@ Scope {
                                     source: Qt.resolvedUrl("../assets/apple-park-preview.jpg")
                                     fillMode: Image.PreserveAspectCrop
                                     horizontalAlignment: Image.AlignRight
-                                    asynchronous: true; smooth: true; mipmap: true
+                                    asynchronous: String(source).indexOf("image://") !== 0; smooth: true; mipmap: true
                                     onStatusChanged: if (status === Image.Ready) previewTexture.scheduleUpdate()
                                 }
                                 Item {
@@ -6092,7 +6092,7 @@ Scope {
                                     source: wpPane.curStill !== "" ? "file://" + wpPane.curStill : ""
                                     sourceSize.width: 520
                                     fillMode: Image.PreserveAspectCrop
-                                    asynchronous: true; smooth: true
+                                    asynchronous: String(source).indexOf("image://") !== 0; smooth: true
                                 }
                                 Loader {
                                     anchors.fill: parent
@@ -6100,7 +6100,7 @@ Scope {
                                     sourceComponent: AnimatedImage {
                                         source: "file://" + wpPane.curPreview
                                         fillMode: Image.PreserveAspectCrop
-                                        asynchronous: true; cache: false; playing: true
+                                        asynchronous: String(source).indexOf("image://") !== 0; cache: false; playing: true
                                     }
                                 }
                             }
@@ -6297,7 +6297,7 @@ Scope {
                                         source: "file://" + (wt.modelData.video ? wt.modelData.thumb : wt.modelData.path)
                                         sourceSize.width: 260
                                         fillMode: Image.PreserveAspectCrop
-                                        asynchronous: true; smooth: true
+                                        asynchronous: String(source).indexOf("image://") !== 0; smooth: true
                                         opacity: status === Image.Ready ? 1 : 0
                                         Behavior on opacity { NumberAnimation { duration: 250 } }
                                     }
@@ -6307,7 +6307,7 @@ Scope {
                                         sourceComponent: AnimatedImage {
                                             source: "file://" + wt.modelData.preview
                                             fillMode: Image.PreserveAspectCrop
-                                            asynchronous: true; cache: false; playing: true
+                                            asynchronous: String(source).indexOf("image://") !== 0; cache: false; playing: true
                                         }
                                     }
                                     Rectangle {
@@ -8608,7 +8608,7 @@ Scope {
                                     fillMode: Image.PreserveAspectFit
                                     smooth: true
                                     mipmap: true
-                                    asynchronous: true
+                                    asynchronous: String(source).indexOf("image://") !== 0
                                 }
                                 MultiEffect {
                                     id: iconFx

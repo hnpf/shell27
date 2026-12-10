@@ -14074,7 +14074,7 @@ Scope {
                                             source: rr.ico
                                             sourceSize: Qt.size(64, 64)
                                             fillMode: Image.PreserveAspectFit
-                                            asynchronous: true
+                                            asynchronous: String(source).indexOf("image://") !== 0
                                             smooth: true
                 }
                                         Glyph {
@@ -14795,7 +14795,7 @@ Scope {
                                                         source: root.iconSrc(cell.e.icon)
                                                         sourceSize: Qt.size(128, 128)
                                                         fillMode: Image.PreserveAspectFit
-                                                        asynchronous: true
+                                                        asynchronous: String(source).indexOf("image://") !== 0
                                                         smooth: true
                             }
                                                     Text {

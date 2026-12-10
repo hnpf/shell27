@@ -65,7 +65,7 @@ Item {
         anchors.horizontalCenter: parent.horizontalCenter
         y: ic.pad
         width: ic.iconSize; height: ic.iconH
-        asynchronous: true; cache: true; smooth: true; mipmap: true
+        asynchronous: String(source).indexOf("image://") !== 0; cache: true; smooth: true; mipmap: true
         fillMode: ic.item && ic.item.kind === "Image" ? Image.PreserveAspectCrop : Image.PreserveAspectFit
         sourceSize: Qt.size(ic.iconSize * 2, ic.iconSize * 2)
         source: ic.source
