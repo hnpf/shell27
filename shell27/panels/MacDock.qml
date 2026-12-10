@@ -8191,7 +8191,17 @@ Scope {
                         Timer {
                             id: sweep
                             interval: 600
-                            onTriggered: { for (var q = wm.count - 1; q >= 0; q--) if (wm.get(q).gone) wm.remove(q); bd.lastCount = wm.count; }
+                            onTriggered: {
+                                var keep = false;
+                                for (var q = wm.count - 1; q >= 0; q--) {
+                                    if (!wm.get(q).gone) continue;
+                                    var it = wrep.itemAt(q);
+                                    if (it && it.cap && it.cap.held !== null) { keep = true; continue; }
+                                    wm.remove(q);
+                                }
+                                bd.lastCount = wm.count;
+                                if (keep) sweep.restart();
+                            }
                         }
                         property int lastCount: -1
                         Connections {
@@ -8651,8 +8661,8 @@ Scope {
                                     SafeCapture {
                                         id: sv
                                         anchors.centerIn: parent
-                                        want: (root.hub && (!root.hub.windowCapture || root.hub.storm)) ? null : cell.heldTl
-                                        graceMs: 400        // longer than the cell's leave animation: the preview stays until the cell is gone, and nothing is in flight by then
+                                        want: (cell.leavingCell || cell.closingWin || (root.hub && (!root.hub.windowCapture || root.hub.storm))) ? null : cell.heldTl
+                                        graceMs: 250        // shorter than leaveMs (340 ms), so the capture source is released before the leaving cell is destroyed
                                         // live only while the pointer is on the Dock (where you look at them); otherwise one fresh
                                         // frame every 2 s — live previews of every window were ~8% CPU at idle
                                         wantLive: !ui.tucked && !root.previewHold && !cell.closingWin && hh.hovered

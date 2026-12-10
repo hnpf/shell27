@@ -659,7 +659,7 @@ Scope {
                                             Loader {
                                                 id: scLoader
                                                 anchors.fill: parent
-                                                active: true
+                                                active: root.enabled
                                                 sourceComponent: SafeCapture {
                                                     anchors.fill: parent
                                                     want: (win.stageShown && layerFrame.safeTl && !(root.hub && root.hub.storm)) ? layerFrame.safeTl : null
@@ -1190,7 +1190,7 @@ Scope {
                         Loader {
                             id: inScLoader
                             anchors.fill: parent
-                            active: true
+                            active: root.enabled
                             sourceComponent: SafeCapture {
                                 anchors.fill: parent
                                 want: (swapOverlay.incomingWin && swapOverlay.incomingWin.tl && !(root.hub && root.hub.storm)) ? swapOverlay.incomingWin.tl : null
@@ -1328,7 +1328,7 @@ Scope {
                         Loader {
                             id: outScLoader
                             anchors.fill: parent
-                            active: true
+                            active: root.enabled
                             sourceComponent: SafeCapture {
                                 anchors.fill: parent
                                 want: (swapOverlay.outgoingWin && swapOverlay.outgoingWin.tl && !(root.hub && root.hub.storm)) ? swapOverlay.outgoingWin.tl : null

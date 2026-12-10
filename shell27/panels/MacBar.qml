@@ -6965,7 +6965,16 @@ Scope {
                         Timer {
                             id: sweep
                             interval: 600
-                            onTriggered: { for (var q = wm.count - 1; q >= 0; q--) if (wm.get(q).gone) wm.remove(q); }
+                            onTriggered: {
+                                var keep = false;
+                                for (var q = wm.count - 1; q >= 0; q--) {
+                                    if (!wm.get(q).gone) continue;
+                                    var it = wrep.itemAt(q);
+                                    if (it && it.cap && it.cap.held !== null) { keep = true; continue; }
+                                    wm.remove(q);
+                                }
+                                if (keep) sweep.restart();
+                            }
 }
                         Connections {
                             target: root
