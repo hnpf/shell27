@@ -51,6 +51,8 @@ hl.bind("ALT + TAB",          hl.dsp.exec_cmd(qs .. "switcher next"))
 hl.bind("CTRL + ALT + W",     hl.dsp.exec_cmd(qs .. "wallpapers toggle"))
 hl.bind("PRINT",              hl.dsp.exec_cmd(qs .. "screenshot region"))
 hl.bind("SUPER + SHIFT + R",      hl.dsp.exec_cmd("qs kill -c shell27; sleep 0.5; qs -c shell27"))
+-- Pause live screencopy captures for 150 ms before closing the active window so no frame is in flight when Hyprland destroys it.
+hl.bind("SUPER + Q",              hl.dsp.exec_cmd("sh -c '" .. qs .. "windows close_active >/dev/null 2>&1 || hyprctl dispatch \"hl.dsp.window.close()\"'"))
 
 -- Siri Voice-only Mode
 hl.bind("SUPER + F5", hl.dsp.exec_cmd("qs -c shell27 ipc call siri voice_toggle"))

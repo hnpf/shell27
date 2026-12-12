@@ -552,6 +552,9 @@ ShellRoot {
         target: "windows"
         function raise(addr: string): void { sharedHub.showWindow(addr); }
         function restore(name: string): void { sharedHub.restoreAll(name === "hidden" ? "hidden" : "minimized"); }
+        function close_active(): void {
+            sharedHub.closeQuietly(function () { Hyprland.dispatch('hl.dsp.window.close()'); });
+        }
     }
 
     IpcHandler {
