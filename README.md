@@ -9,6 +9,13 @@
 
 ---
 
+> [!CAUTION]
+> This project isn't actively maintained, and is very unstable for daily use. Only use if you're willing to fix crashes and bugs.
+> 
+> There isn't much I can do now, since I no longer bother working on it actively, so use it at your own risk, as you'll likely encounter bugs during use.
+
+---
+
 ### One-line Quick Install
 
 Run the following command on Arch Linux (inside an active Hyprland session) to open the shell27 installer:
